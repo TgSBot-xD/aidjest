@@ -16,6 +16,8 @@
   `mul_` + `add_`, поэтому шаг оптимизатора не вызывает известный CPU-fallback;
 - общий вес token embedding / `lm_head` повторно привязывается после переноса на
   DirectML: backend не создаёт лишнюю матрицу на 25 731 584 параметра;
+- validation и генерация используют `torch.no_grad()`: более строгий
+  `inference_mode()` несовместим с version counters DirectML;
 - обучение идёт в FP32: CUDA AMP и `torch.cuda.*` не вызываются;
 - activation checkpointing реально включён и уменьшает расход памяти;
 - checkpoint сначала записывается в `*.pt.tmp`, а затем атомарно публикуется;
@@ -89,7 +91,7 @@ magic-заголовок, число токенов и фактическую д
 Сначала рекомендуется короткая проверка всей цепочки:
 
 ```powershell
-python train.py --batch_size 1 --seq_len 64 --epochs 1 --logging_steps 10 --save_steps 100
+python train.py --batch_size 1 --seq_len 64 --epochs 1 --max_steps 100 --logging_steps 10 --save_steps 100
 ```
 
 Затем запуск с контекстом 512:
@@ -107,6 +109,7 @@ python train.py --batch_size 1 --seq_len 512 --epochs 1 --lr 3e-4
 | `batch_size` | 1 | Размер batch; безопасный старт для 12 GiB |
 | `seq_len` | 512 | Длина input и target |
 | `epochs` | 3 | Количество эпох |
+| `max_steps` | 0 | Лимит шагов; `0` — весь объём указанных эпох |
 | `lr` | `3e-4` | Максимальный learning rate |
 | `warmup_ratio` | 0.1 | Доля linear warmup |
 | `weight_decay` | 0.1 | Decoupled weight decay |
@@ -119,6 +122,11 @@ python train.py --batch_size 1 --seq_len 512 --epochs 1 --lr 3e-4
 `dropout=0` выбран намеренно: PyTorch checkpointing не умеет корректно сохранять
 RNG-состояние DirectML при пересчёте activations. Если на DirectML включить dropout,
 код завершится с явной ошибкой вместо незаметно неверных градиентов.
+
+При `max_steps > 0` финальная validation также ограничена значением
+`validation_batches`; это не позволяет короткому smoke-тесту перейти в многочасовую
+проверку полного validation-набора. При обычном полном обучении (`max_steps=0`) в
+конце проверяется весь validation split.
 
 ## Генерация
 

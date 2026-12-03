@@ -23,6 +23,7 @@ python train.py \
   --batch_size 1 \
   --seq_len 64 \
   --epochs 1 \
+  --max_steps 100 \
   --lr 3e-4 \
   --logging_steps 10
 

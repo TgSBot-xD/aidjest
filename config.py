@@ -36,6 +36,7 @@ class TrainConfig:
     batch_size: int = 1
     seq_len: int = 512
     epochs: int = 3
+    max_steps: int = 0
     lr: float = 3e-4
     warmup_ratio: float = 0.1
     weight_decay: float = 0.1

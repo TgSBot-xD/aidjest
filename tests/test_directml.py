@@ -29,7 +29,9 @@ class DirectMLIntegrationTests(unittest.TestCase):
                 dropout=0.0,
                 rope=True,
             )
-        ).to(device)
+        )
+        expected_parameter_count = model.count_parameters()
+        model.to(device)
         optimizer = DMLAdamW(
             model.parameters(), lr=3e-4, betas=(0.9, 0.95), weight_decay=0.1
         )
@@ -45,6 +47,9 @@ class DirectMLIntegrationTests(unittest.TestCase):
                 model.parameters(), max_norm=1.0, foreach=False
             )
             optimizer.step()
+            model.eval()
+            with torch.no_grad():
+                eval_logits = model(input_ids)
 
         fallback_warnings = [
             str(warning.message)
@@ -53,6 +58,9 @@ class DirectMLIntegrationTests(unittest.TestCase):
         ]
         self.assertEqual(fallback_warnings, [])
         self.assertEqual(logits.device.type, "privateuseone")
+        self.assertEqual(eval_logits.device.type, "privateuseone")
+        self.assertIs(model.lm_head.weight, model.wte.weight)
+        self.assertEqual(model.count_parameters(), expected_parameter_count)
 
 
 if __name__ == "__main__":

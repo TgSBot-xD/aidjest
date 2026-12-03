@@ -9,6 +9,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.train.device, "directml")
         self.assertEqual(config.train.precision, "fp32")
         self.assertEqual(config.train.batch_size, 1)
+        self.assertEqual(config.train.max_steps, 0)
         self.assertEqual(config.model.dropout, 0.0)
 
     def test_default_parameter_count_matches_architecture(self):

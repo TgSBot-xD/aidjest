@@ -73,6 +73,17 @@ def get_lr_scheduler(optimizer, total_steps: int, warmup_ratio: float):
     return LambdaLR(optimizer, lr_lambda)
 
 
+def _planned_training_steps(
+    steps_per_epoch: int, epochs: int, max_steps: int
+) -> tuple[int, int]:
+    """Return available and requested optimizer-step counts."""
+    available_steps = steps_per_epoch * epochs
+    planned_steps = (
+        min(available_steps, max_steps) if max_steps > 0 else available_steps
+    )
+    return available_steps, planned_steps
+
+
 def train_step(
     model,
     batch,
@@ -133,7 +144,10 @@ def evaluate(
     total_loss = 0.0
     total_tokens = 0
 
-    with torch.inference_mode():
+    # DirectML operators may update tensor version counters during forward.
+    # no_grad disables autograd without creating inference tensors that reject
+    # those updates.
+    with torch.no_grad():
         for batch_idx, batch in enumerate(val_loader):
             if max_batches is not None and max_batches > 0 and batch_idx >= max_batches:
                 break
@@ -304,6 +318,8 @@ def _validate_config(cfg: Config) -> None:
         raise ValueError("batch_size must be positive")
     if cfg.train.epochs <= 0:
         raise ValueError("epochs must be positive")
+    if cfg.train.max_steps < 0:
+        raise ValueError("max_steps cannot be negative")
     if cfg.train.seq_len <= 0:
         raise ValueError("seq_len must be positive")
     if cfg.train.seq_len > cfg.model.max_seq_len:
@@ -401,7 +417,11 @@ def main(cfg: Config = None, **kwargs):
         optimizer_kwargs["foreach"] = False
     optimizer = optimizer_class(model.parameters(), **optimizer_kwargs)
     optimizer.zero_grad(set_to_none=True)
-    total_steps = len(train_loader) * cfg.train.epochs
+    available_steps, total_steps = _planned_training_steps(
+        len(train_loader),
+        cfg.train.epochs,
+        cfg.train.max_steps,
+    )
     scheduler = get_lr_scheduler(optimizer, total_steps, cfg.train.warmup_ratio)
     scaler = (
         torch.amp.GradScaler("cuda", enabled=True)
@@ -411,9 +431,10 @@ def main(cfg: Config = None, **kwargs):
 
     print("\n[4/4] Training...")
     print(
-        f"  Steps: {len(train_loader)} per epoch × {cfg.train.epochs} epochs "
-        f"= {total_steps} total"
+        f"  Steps available: {len(train_loader)} per epoch × "
+        f"{cfg.train.epochs} epochs = {available_steps}"
     )
+    print(f"  Steps planned: {total_steps}")
     print(f"  Warmup: {cfg.train.warmup_ratio:.1%}")
     print(f"  Periodic validation batches: {cfg.train.validation_batches or 'all'}")
     print(f"  Checkpoints retained: {cfg.train.keep_checkpoints}")
@@ -422,8 +443,11 @@ def main(cfg: Config = None, **kwargs):
     model.train()
     global_step = 0
     processed_tokens = 0
+    last_checkpoint_step = -1
+    last_checkpoint_loss: float | None = None
     start_time = time.time()
 
+    stop_training = False
     for epoch in range(cfg.train.epochs):
         epoch_loss_sum = 0.0
         epoch_tokens = 0
@@ -473,24 +497,47 @@ def main(cfg: Config = None, **kwargs):
                 checkpoint_path = save_checkpoint(
                     model, optimizer, global_step, val_loss, cfg
                 )
+                last_checkpoint_step = global_step
+                last_checkpoint_loss = val_loss
                 print(f"  ✓ Saved: {checkpoint_path}")
+
+            if global_step >= total_steps:
+                stop_training = True
+                break
 
         avg_loss = epoch_loss_sum / max(epoch_tokens, 1)
         print(
             f"\n  Epoch {epoch + 1}/{cfg.train.epochs} done. "
             f"Avg loss: {avg_loss:.4f}\n"
         )
+        if stop_training:
+            break
 
-    final_loss = evaluate(
-        model,
-        val_loader,
-        cfg,
-        device,
-        amp_dtype,
-        max_batches=None,
+    final_batches = cfg.train.validation_batches if cfg.train.max_steps > 0 else None
+    if (
+        global_step == last_checkpoint_step
+        and last_checkpoint_loss is not None
+        and cfg.train.max_steps > 0
+    ):
+        final_loss = last_checkpoint_loss
+    else:
+        final_loss = evaluate(
+            model,
+            val_loader,
+            cfg,
+            device,
+            amp_dtype,
+            max_batches=final_batches,
+        )
+        save_checkpoint(model, optimizer, global_step, final_loss, cfg)
+
+    validation_scope = (
+        f"{final_batches} batches" if final_batches else "full validation set"
     )
-    save_checkpoint(model, optimizer, global_step, final_loss, cfg)
-    print(f"\n✓ Training complete. Final full val loss: {final_loss:.4f}")
+    print(
+        f"\n✓ Training complete. Final val loss "
+        f"({validation_scope}): {final_loss:.4f}"
+    )
     print(f"  Checkpoints: {cfg.train.output_dir}/")
 
 

@@ -6,7 +6,12 @@ from types import SimpleNamespace
 from unittest import mock
 
 from config import Config
-from train import _apply_overrides, _prune_checkpoints, save_checkpoint
+from train import (
+    _apply_overrides,
+    _planned_training_steps,
+    _prune_checkpoints,
+    save_checkpoint,
+)
 
 
 class FakeStateful:
@@ -15,6 +20,11 @@ class FakeStateful:
 
 
 class CheckpointTests(unittest.TestCase):
+    def test_max_steps_limits_large_dataset_run(self):
+        self.assertEqual(_planned_training_steps(1_000, 3, 100), (3_000, 100))
+        self.assertEqual(_planned_training_steps(1_000, 3, 0), (3_000, 3_000))
+        self.assertEqual(_planned_training_steps(100, 1, 500), (100, 100))
+
     def test_device_override_targets_train_config(self):
         config = Config()
         _apply_overrides(config, {"device": "cpu"})

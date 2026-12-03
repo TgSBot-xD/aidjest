@@ -18,7 +18,7 @@ Write-Host "`n=== aidjest: подготовка WikiText-2 ==="
 & $Python scripts\download_dataset.py --dataset wikitext_2 --output data
 
 Write-Host "`n=== aidjest: короткое обучение ==="
-& $Python train.py --batch_size 1 --seq_len 64 --epochs 1 --lr 3e-4 --logging_steps 10 --save_steps 100
+& $Python train.py --batch_size 1 --seq_len 64 --epochs 1 --max_steps 100 --lr 3e-4 --logging_steps 10 --save_steps 100
 
 Write-Host "`n=== aidjest: генерация ==="
 & $Python generate.py --checkpoint checkpoints\latest.pt --prompt "The"

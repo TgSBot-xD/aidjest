@@ -20,7 +20,7 @@ def _apply_overrides(cfg: Config, overrides: dict) -> None:
             raise ValueError(f"Unknown configuration option: {key}")
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def generate(model, tokenizer, prompt: str, config: GenerateConfig) -> str:
     """Сгенерировать текст, используя не более model.max_seq_len токенов контекста."""
     if config.max_new_tokens < 0:
