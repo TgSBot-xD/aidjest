@@ -1,8 +1,10 @@
 """Скрипт обучения модели с нуля."""
 
 import contextlib
+import math
 import os
 import time
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
@@ -10,175 +12,232 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader
 
-
-@contextlib.contextmanager
-def _dummy_context():
-    """No-op context manager for CPU fallback."""
-    yield
-
-
 from config import Config
 from data.dataset import load_dataset, load_tokenizer
 from model.model import Transformer
 
 
+def _apply_overrides(cfg: Config, overrides: dict) -> None:
+    sections = (cfg.model, cfg.train, cfg.data, cfg.generate)
+    for key, value in overrides.items():
+        for section in sections:
+            if hasattr(section, key):
+                setattr(section, key, value)
+                break
+        else:
+            raise ValueError(f"Unknown configuration option: {key}")
+
+
+def _resolve_amp_dtype(device: torch.device, precision: str):
+    precision = precision.lower()
+    if precision not in {"bf16", "fp16", "fp32"}:
+        raise ValueError("precision must be one of: bf16, fp16, fp32")
+    if device.type != "cuda" or precision == "fp32":
+        return None
+    if precision == "bf16":
+        if not torch.cuda.is_bf16_supported():
+            raise RuntimeError("The selected CUDA device does not support BF16")
+        return torch.bfloat16
+    # CUDA devices supported by the required PyTorch versions can execute FP16.
+    return torch.float16
+
+
+def _autocast_context(device: torch.device, amp_dtype):
+    if amp_dtype is None:
+        return contextlib.nullcontext()
+    return torch.autocast(device_type=device.type, dtype=amp_dtype)
+
+
 def get_lr_scheduler(optimizer, total_steps: int, warmup_ratio: float):
-    """Linear warmup + cosine decay."""
+    """Linear warmup followed by cosine decay."""
+    if total_steps <= 0:
+        raise ValueError("total_steps must be positive")
+    if not 0.0 <= warmup_ratio < 1.0:
+        raise ValueError("warmup_ratio must satisfy 0 <= warmup_ratio < 1")
     warmup_steps = int(total_steps * warmup_ratio)
 
-    def lr_lambda(step):
-        if step < warmup_steps:
-            return step / warmup_steps
-        progress = (step - warmup_steps) / (total_steps - warmup_steps)
-        return 0.5 * (1 + torch.cos(torch.tensor(progress * 3.14159)))
+    def lr_lambda(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return (step + 1) / warmup_steps
+        decay_steps = max(1, total_steps - warmup_steps)
+        progress = min(1.0, max(0.0, (step - warmup_steps) / decay_steps))
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
 
     return LambdaLR(optimizer, lr_lambda)
 
 
 def train_step(
-    model, batch, config: Config, optimizer, scaler, max_grad_norm: float = 1.0
-):
-    """Один шаг обучения. Возвращает loss."""
+    model,
+    batch,
+    config: Config,
+    optimizer,
+    scaler,
+    device: torch.device,
+    amp_dtype,
+) -> tuple[float, int, bool]:
+    """Выполнить один optimizer step и вернуть loss, tokens, step_applied."""
     batch = torch.as_tensor(batch).contiguous()
-    input_ids = batch[:, :-1].contiguous().to(config.train.device)
-    targets = batch[:, 1:].contiguous().to(config.train.device)
+    input_ids = batch[:, :-1].to(device, non_blocking=True)
+    targets = batch[:, 1:].to(device, non_blocking=True)
 
-    # Forward
-    prec = config.train.precision
-    if prec == "bf16" and torch.cuda.is_bf16_supported():
-        amp_dtype = torch.bfloat16
-    elif prec == "fp16" and torch.cuda.is_fp16_supported():
-        amp_dtype = torch.float16
-    else:
-        amp_dtype = None
-
-    if amp_dtype is not None:
-        autocast_ctx = torch.autocast("cuda", dtype=amp_dtype)
-    else:
-        autocast_ctx = _dummy_context()
-
-    with autocast_ctx:
+    with _autocast_context(device, amp_dtype):
         logits = model(input_ids, use_checkpoint=True)
         loss = F.cross_entropy(
             logits.reshape(-1, config.model.vocab_size),
-            targets.view(-1),
+            targets.reshape(-1),
         )
 
-    # Backward
+    step_applied = True
     if scaler is not None:
+        scale_before = scaler.get_scale()
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        if config.train.max_grad_norm > 0:
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), config.train.max_grad_norm
+            )
         scaler.step(optimizer)
         scaler.update()
+        step_applied = scaler.get_scale() >= scale_before
     else:
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        if config.train.max_grad_norm > 0:
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), config.train.max_grad_norm
+            )
         optimizer.step()
+
     optimizer.zero_grad(set_to_none=True)
+    return loss.item(), targets.numel(), step_applied
 
-    return loss.item()
 
-
-def evaluate(model, val_loader, config: Config):
-    """Валидация. Возвращает средний loss."""
+def evaluate(
+    model,
+    val_loader,
+    config: Config,
+    device: torch.device,
+    amp_dtype,
+    max_batches: int | None = None,
+) -> float:
+    """Посчитать средний token loss на полном или ограниченном наборе батчей."""
+    was_training = model.training
     model.eval()
     total_loss = 0.0
-    steps = 0
+    total_tokens = 0
 
-    prec = config.train.precision
-    if prec == "bf16" and torch.cuda.is_bf16_supported():
-        amp_dtype = torch.bfloat16
-    elif prec == "fp16" and torch.cuda.is_fp16_supported():
-        amp_dtype = torch.float16
-    else:
-        amp_dtype = None
-
-    if amp_dtype is not None:
-        autocast_ctx = torch.autocast("cuda", dtype=amp_dtype)
-    else:
-        autocast_ctx = _dummy_context()
-
-    with torch.no_grad():
-        for batch in val_loader:
+    with torch.inference_mode():
+        for batch_idx, batch in enumerate(val_loader):
+            if max_batches is not None and max_batches > 0 and batch_idx >= max_batches:
+                break
             batch = torch.as_tensor(batch).contiguous()
-            input_ids = batch[:, :-1].contiguous().to(config.train.device)
-            targets = batch[:, 1:].contiguous().to(config.train.device)
+            input_ids = batch[:, :-1].to(device, non_blocking=True)
+            targets = batch[:, 1:].to(device, non_blocking=True)
 
-            with autocast_ctx:
+            with _autocast_context(device, amp_dtype):
                 logits = model(input_ids)
                 loss = F.cross_entropy(
                     logits.reshape(-1, config.model.vocab_size),
-                    targets.view(-1),
+                    targets.reshape(-1),
                 )
 
-            total_loss += loss.item()
-            steps += 1
+            token_count = targets.numel()
+            total_loss += loss.item() * token_count
+            total_tokens += token_count
 
-    model.train()
-    return total_loss / max(steps, 1)
+    if was_training:
+        model.train()
+    if total_tokens == 0:
+        raise ValueError("Validation loader produced no tokens")
+    return total_loss / total_tokens
 
 
-def save_checkpoint(model, optimizer, step, loss, config: Config):
-    """Сохранить чекпоинт."""
+def _prune_checkpoints(output_dir: str, keep_checkpoints: int) -> None:
+    if keep_checkpoints < 1:
+        raise ValueError("keep_checkpoints must be at least 1")
+    checkpoints = sorted(
+        Path(output_dir).glob("step_*.pt"),
+        key=lambda path: (path.stat().st_mtime_ns, path.name),
+    )
+    for old_checkpoint in checkpoints[:-keep_checkpoints]:
+        old_checkpoint.unlink()
+
+
+def save_checkpoint(model, optimizer, step: int, loss: float, config: Config) -> str:
+    """Сохранить checkpoint и оставить только последние N файлов."""
     os.makedirs(config.train.output_dir, exist_ok=True)
-    path = os.path.join(config.train.output_dir, f"step_{step:06d}_loss_{loss:.4f}.pt")
+    filename = f"step_{step:06d}_loss_{loss:.4f}.pt"
+    path = os.path.join(config.train.output_dir, filename)
+    torch.save(
+        {
+            "step": step,
+            "loss": loss,
+            "model_state": model.state_dict(),
+            "optimizer_state": optimizer.state_dict(),
+            "config": config,
+        },
+        path,
+    )
 
-    checkpoint = {
-        "step": step,
-        "loss": loss,
-        "model_state": model.state_dict(),
-        "optimizer_state": optimizer.state_dict(),
-        "config": config,
-    }
-    torch.save(checkpoint, path)
-
-    # Keep only latest
     latest = os.path.join(config.train.output_dir, "latest.pt")
-    if os.path.exists(latest):
-        os.remove(latest)
-    os.symlink(os.path.basename(path), latest)
+    temporary_link = f"{latest}.tmp"
+    if os.path.lexists(temporary_link):
+        os.remove(temporary_link)
+    os.symlink(os.path.basename(path), temporary_link)
+    os.replace(temporary_link, latest)
 
+    _prune_checkpoints(config.train.output_dir, config.train.keep_checkpoints)
     return path
+
+
+def _validate_config(cfg: Config) -> None:
+    if cfg.train.batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    if cfg.train.epochs <= 0:
+        raise ValueError("epochs must be positive")
+    if cfg.train.seq_len <= 0:
+        raise ValueError("seq_len must be positive")
+    if cfg.train.seq_len > cfg.model.max_seq_len:
+        raise ValueError("seq_len cannot exceed model.max_seq_len")
+    if cfg.train.logging_steps <= 0 or cfg.train.save_steps <= 0:
+        raise ValueError("logging_steps and save_steps must be positive")
+    if cfg.train.validation_batches < 0:
+        raise ValueError("validation_batches cannot be negative")
+    if cfg.train.keep_checkpoints < 1:
+        raise ValueError("keep_checkpoints must be at least 1")
 
 
 def main(cfg: Config = None, **kwargs):
     """Основной цикл обучения."""
     if cfg is None:
         cfg = Config()
-    # Override config with kwargs
-    for k, v in kwargs.items():
-        if hasattr(cfg, k):
-            setattr(cfg, k, v)
-        elif hasattr(cfg.model, k):
-            setattr(cfg.model, k, v)
-        elif hasattr(cfg.train, k):
-            setattr(cfg.train, k, v)
-        elif hasattr(cfg.data, k):
-            setattr(cfg.data, k, v)
-        elif hasattr(cfg.generate, k):
-            setattr(cfg.generate, k, v)
-    torch.manual_seed(cfg.train.seed)
-    torch.cuda.manual_seed(cfg.train.seed)
+    _apply_overrides(cfg, kwargs)
+    _validate_config(cfg)
 
-    device = cfg.train.device
-    # Auto-detect device if CUDA unavailable
-    if device == "cuda" and not torch.cuda.is_available():
-        device = "cpu"
-        cfg.train.device = device
+    torch.manual_seed(cfg.train.seed)
+    device = torch.device(cfg.train.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        device = torch.device("cpu")
+        cfg.train.device = "cpu"
         print("  Warning: CUDA not available, using CPU")
+    elif device.type == "cuda":
+        torch.cuda.manual_seed_all(cfg.train.seed)
+
+    amp_dtype = _resolve_amp_dtype(device, cfg.train.precision)
     print(f"Device: {device}")
-    print(f"Model params: {cfg.n_params_cached:,}")
+    print(f"Configured model params: {cfg.n_params:,}")
     print(f"Vocab size: {cfg.model.vocab_size}")
     print(f"Batch size: {cfg.train.batch_size}")
     print(f"Seq len: {cfg.train.seq_len}")
     print(f"Precision: {cfg.train.precision}")
 
-    # Prepare data
     print("\n[1/4] Loading data...")
     tokenizer = load_tokenizer()
+    if tokenizer.vocab_size != cfg.model.vocab_size:
+        raise ValueError(
+            f"Tokenizer vocab ({tokenizer.vocab_size}) does not match model vocab "
+            f"({cfg.model.vocab_size})"
+        )
     print(f"  Tokenizer vocab: {tokenizer.vocab_size}")
-
     train_ds, val_ds = load_dataset(cfg.data, cfg.train.seq_len)
 
     train_loader = DataLoader(
@@ -186,103 +245,129 @@ def main(cfg: Config = None, **kwargs):
         batch_size=cfg.train.batch_size,
         shuffle=True,
         num_workers=4,
-        pin_memory=device == "cuda",
+        pin_memory=device.type == "cuda",
     )
     val_loader = DataLoader(
         val_ds,
         batch_size=cfg.train.batch_size,
         shuffle=False,
         num_workers=2,
-        pin_memory=device == "cuda",
+        pin_memory=device.type == "cuda",
     )
 
-    # Build model
     print("\n[2/4] Building model...")
     model = Transformer(cfg.model).to(device)
-    n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    n_trainable = model.count_parameters()
     print(f"  Parameters: {n_trainable:,}")
-
-    # VRAM check
-    if torch.cuda.is_available():
-        vram = torch.cuda.get_device_properties(0).total_mem / 1024**3
+    if n_trainable != cfg.n_params:
+        raise RuntimeError(
+            f"Parameter count mismatch: config={cfg.n_params}, model={n_trainable}"
+        )
+    if device.type == "cuda":
+        vram = torch.cuda.get_device_properties(device).total_memory / 1024**3
         print(f"  GPU VRAM: {vram:.1f} GB")
+        torch.cuda.reset_peak_memory_stats(device)
     else:
         print("  GPU: not available (CPU mode)")
 
-    # Optimizer
     print("\n[3/4] Setting up optimizer...")
     optimizer = AdamW(
         model.parameters(),
         lr=cfg.train.lr,
         weight_decay=cfg.train.weight_decay,
+        betas=(0.9, 0.95),
     )
-
+    optimizer.zero_grad(set_to_none=True)
     total_steps = len(train_loader) * cfg.train.epochs
     scheduler = get_lr_scheduler(optimizer, total_steps, cfg.train.warmup_ratio)
+    scaler = (
+        torch.amp.GradScaler("cuda", enabled=True)
+        if device.type == "cuda" and amp_dtype == torch.float16
+        else None
+    )
 
-    # Mixed precision
-    use_amp = torch.cuda.is_available() and cfg.train.precision == "fp16"
-    if device == "cpu":
-        use_amp = False
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if use_amp else None
-
-    # Training loop
     print("\n[4/4] Training...")
     print(
-        f"  Steps: {len(train_loader)} per epoch × {cfg.train.epochs} epochs = {total_steps} total"
+        f"  Steps: {len(train_loader)} per epoch × {cfg.train.epochs} epochs "
+        f"= {total_steps} total"
     )
     print(f"  Warmup: {cfg.train.warmup_ratio:.1%}")
+    print(f"  Periodic validation batches: {cfg.train.validation_batches or 'all'}")
+    print(f"  Checkpoints retained: {cfg.train.keep_checkpoints}")
     print("-" * 60)
 
     model.train()
     global_step = 0
+    processed_tokens = 0
     start_time = time.time()
 
     for epoch in range(cfg.train.epochs):
-        epoch_loss = 0.0
-        epoch_steps = 0
+        epoch_loss_sum = 0.0
+        epoch_tokens = 0
 
-        for batch_idx, batch in enumerate(train_loader):
-            loss = train_step(model, batch, cfg, optimizer, scaler)
+        for batch in train_loader:
+            loss, token_count, step_applied = train_step(
+                model,
+                batch,
+                cfg,
+                optimizer,
+                scaler,
+                device,
+                amp_dtype,
+            )
+            processed_tokens += token_count
+            epoch_loss_sum += loss * token_count
+            epoch_tokens += token_count
+
+            if not step_applied:
+                continue
             scheduler.step()
-
-            epoch_loss += loss
-            epoch_steps += 1
             global_step += 1
 
-            # Logging
             if global_step % cfg.train.logging_steps == 0:
                 elapsed = time.time() - start_time
-                tokens_per_sec = (
-                    cfg.train.batch_size * cfg.train.seq_len * global_step
-                ) / elapsed
                 lr = optimizer.param_groups[0]["lr"]
-                print(
-                    f"  Step {global_step:6d} | "
-                    f"Loss: {loss:.4f} | "
-                    f"LR: {lr:.2e} | "
-                    f"tok/s: {tokens_per_sec:.0f} | "
+                message = (
+                    f"  Step {global_step:6d} | Loss: {loss:.4f} | "
+                    f"LR: {float(lr):.2e} | tok/s: {processed_tokens / elapsed:.0f} | "
                     f"Time: {elapsed / 60:.1f}m"
                 )
+                if device.type == "cuda":
+                    peak = torch.cuda.max_memory_allocated(device) / 1024**3
+                    message += f" | VRAM peak: {peak:.2f} GiB"
+                print(message)
 
-            # Validation + save
             if global_step % cfg.train.save_steps == 0:
-                val_loss = evaluate(model, val_loader, cfg)
-                print(f"  ✓ Val loss: {val_loss:.4f}")
-                ckpt_path = save_checkpoint(
+                val_loss = evaluate(
+                    model,
+                    val_loader,
+                    cfg,
+                    device,
+                    amp_dtype,
+                    max_batches=cfg.train.validation_batches,
+                )
+                print(f"  ✓ Val loss ({cfg.train.validation_batches or 'all'} batches): {val_loss:.4f}")
+                checkpoint_path = save_checkpoint(
                     model, optimizer, global_step, val_loss, cfg
                 )
-                print(f"  ✓ Saved: {ckpt_path}")
+                print(f"  ✓ Saved: {checkpoint_path}")
 
-        avg_loss = epoch_loss / max(epoch_steps, 1)
+        avg_loss = epoch_loss_sum / max(epoch_tokens, 1)
         print(
-            f"\n  Epoch {epoch + 1}/{cfg.train.epochs} done. Avg loss: {avg_loss:.4f}\n"
+            f"\n  Epoch {epoch + 1}/{cfg.train.epochs} done. "
+            f"Avg loss: {avg_loss:.4f}\n"
         )
 
-    # Final save
-    final_loss = evaluate(model, val_loader, cfg)
+    final_loss = evaluate(
+        model,
+        val_loader,
+        cfg,
+        device,
+        amp_dtype,
+        max_batches=None,
+    )
     save_checkpoint(model, optimizer, global_step, final_loss, cfg)
-    print(f"\n✓ Training complete. Final val loss: {final_loss:.4f}")
+    print(f"\n✓ Training complete. Final full val loss: {final_loss:.4f}")
     print(f"  Checkpoints: {cfg.train.output_dir}/")
 
 

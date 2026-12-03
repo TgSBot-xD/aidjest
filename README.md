@@ -1,74 +1,79 @@
 # aidjest
 
-Обучение Decoder-only Transformer модели (~114M параметров) с нуля на NVIDIA GPU (CUDA).
+Небольшой проект для проверки обучения decoder-only Transformer с нуля на NVIDIA GPU.
+Конфигурация по умолчанию содержит около 114 млн параметров и использует CUDA, BF16,
+activation checkpointing и fused scaled dot-product attention PyTorch.
 
 ## Архитектура
 
-- Decoder-only Transformer (GPT-style) с RMSNorm и RoPE
-- ~114M параметров (28 слоёв)
-- `d_model=512`, 28 слоёв, 8 attention heads
-- Rotary Positional Embeddings (RoPE)
-- Byte-Level BPE-токенизатор (tiktoken, gpt2, vocab=50257)
-- Weight tying между embedding и lm_head
-- GELU-активация в FFN, causal masked attention
+- decoder-only Transformer с pre-norm RMSNorm;
+- 28 слоёв, `d_model=512`, 8 attention heads;
+- RoPE либо обучаемые position embeddings при `rope=False`;
+- causal SDPA с автоматическим выбором доступного CUDA kernel;
+- GELU FFN и weight tying между token embedding и `lm_head`;
+- GPT-2 BPE, словарь 50 257 токенов;
+- максимальный контекст 512 токенов.
 
-## Структура проекта
-
-```
-aidjest/
-├── config.py          # Конфигурация (модель, данные, обучение, генерация)
-├── train.py           # Скрипт обучения с AMP и чекпоинтами
-├── generate.py        # Генерация текста из обученной модели
-├── requirements.txt   # Зависимости
-├── scripts/
-│   ├── download_dataset.py  # Скачивание и токенизация датасетов
-│   └── quickstart.sh         # Быстрый старт
-├── model/
-│   └── model.py       # Transformer, Attention, RMSNorm, RoPE, FFN
-├── data/
-│   └── dataset.py     # Токенизатор, загрузка и чанки данных
-├── checkpoints/       # Чекпоинты (step_XXXXXX_loss_XXXX.pt)
-└── data/              # Токенизированные данные (.bin)
-```
+Точное число параметров для конфигурации по умолчанию: `113,841,152`.
 
 ## Установка
 
 ```bash
+git clone https://github.com/TgSBot-xD/aidjest.git
 cd aidjest
+git switch CUDA
+
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install --upgrade pip
 ```
 
-CUDA-версия PyTorch (рекомендуется для NVIDIA GPU):
+Сначала установите подходящий CUDA wheel PyTorch. Например, для локальных wheel-файлов:
 
 ```bash
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+python -m pip install ./wheels/torch-*.whl
 ```
+
+Затем установите остальные зависимости:
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+`requirements.txt` не требует `torchvision` или `accelerate`: проект их не использует.
+
+## Быстрый эксперимент
+
+```bash
+bash scripts/quickstart.sh
+```
+
+Скрипт загружает WikiText-2, запускает одну эпоху с batch size 8 и затем генерирует
+пример из финального checkpoint.
 
 ## Подготовка данных
 
-Скачать и токенизировать встроенный датасет:
+Небольшой набор для проверки кода:
 
 ```bash
 python scripts/download_dataset.py --dataset wikitext_2 --output data
 ```
 
-Доступные датасеты:
+Более крупный набор:
 
-| Имя | Описание | Размер |
-|-----|----------|--------|
-| `wikitext_2` | Wikipedia, быстрый старт | ~2M токенов |
-| `wikitext_103` | Wikipedia, полный | ~103M токенов |
-| `enron` | Корпус email | ~1M токенов |
+```bash
+python scripts/download_dataset.py --dataset wikitext_103 --output data
+```
 
-Или использовать свой файл:
+Локальный UTF-8 файл также поддерживается:
 
 ```bash
 python scripts/download_dataset.py --dataset /path/to/text.txt --output data
 ```
 
-Скрипт автоматически скачает архив, извлечёт его, токенизирует через GPT-2 BPE и сохранит в бинарный формат с разбиением 90/10 train/val.
+Скрипт создаёт `train.bin` и `val.bin` с разбиением 90/10. Формат содержит magic
+`BINT`, число токенов и little-endian `uint16` token IDs. Загрузчик проверяет длину
+payload по заголовку.
 
 ## Обучение
 
@@ -76,82 +81,63 @@ python scripts/download_dataset.py --dataset /path/to/text.txt --output data
 python train.py
 ```
 
-Переопределение параметров через CLI (используется [Fire](https://github.com/google/python-fire)):
+Для первого запуска на GPU с 12 GiB VRAM рекомендуется:
 
 ```bash
-python train.py --batch_size 16 --seq_len 512 --epochs 3 --lr 1e-3
+python train.py \
+  --batch_size 8 \
+  --epochs 1 \
+  --lr 3e-4 \
+  --logging_steps 10
 ```
 
-Доступные аргументы:
+Основные параметры:
 
 | Параметр | По умолчанию | Описание |
-|----------|-------------|----------|
-| `batch_size` | 16 | Размер батча на GPU |
-| `seq_len` | 512 | Длина последовательности |
+|---|---:|---|
+| `batch_size` | 8 | Размер GPU batch |
+| `seq_len` | 512 | Число input/target токенов в примере |
 | `epochs` | 3 | Количество эпох |
-| `lr` | 0.003 | Начальная learning rate |
-| `warmup_ratio` | 0.1 | Пропорция linear warmup |
-| `weight_decay` | 0.1 | Weight decay (AdamW) |
-| `precision` | bf16 | bf16 / fp16 / fp32 |
-| `device` | cuda | cuda (CUDA) / cpu |
+| `lr` | `3e-4` | Максимальный learning rate |
+| `warmup_ratio` | 0.1 | Доля linear warmup |
+| `weight_decay` | 0.1 | AdamW weight decay |
+| `max_grad_norm` | 1.0 | Gradient clipping; `<=0` отключает |
+| `precision` | `bf16` | `bf16`, `fp16` или `fp32` |
+| `logging_steps` | 50 | Интервал логирования |
+| `save_steps` | 500 | Интервал validation/checkpoint |
+| `validation_batches` | 50 | Батчи периодической validation; `0` — все |
+| `keep_checkpoints` | 2 | Число сохраняемых `step_*.pt` файлов |
 
-Во время обучения:
-- Логирование каждые 50 шагов (loss, LR, tokens/sec)
-- Чекпоинты сохраняются каждые 500 шагов
-- Валидация и автосохранение лучшего чекпоинта
+В конце обучения всегда выполняется полная validation. `latest.pt` является симлинком
+на последний checkpoint. Старые `step_*.pt` автоматически удаляются согласно
+`keep_checkpoints`.
+
+Лог содержит loss, learning rate, tokens/sec и пиковое выделение VRAM. При FP16
+используется `GradScaler`; BF16 работает без scaling.
 
 ## Генерация
 
 ```bash
-python generate.py --checkpoint checkpoints/latest.pt --prompt "The quick brown fox"
+python generate.py \
+  --checkpoint checkpoints/latest.pt \
+  --prompt "The quick brown fox"
 ```
 
-Параметры генерации:
+Генератор берёт архитектуру модели из сохранённого `Config`, строго загружает все веса,
+проверяет словарь и ограничивает рабочий контекст значением `max_seq_len`. Поддерживаются:
 
-| Параметр | По умолчанию | Описание |
-|----------|-------------|----------|
-| `max_new_tokens` | 100 | Максимум новых токенов |
-| `temperature` | 0.8 | Температура выборки |
-| `top_p` | 0.9 | Nucleus sampling порог |
+| Параметр | По умолчанию |
+|---|---:|
+| `max_new_tokens` | 100 |
+| `temperature` | 0.8 |
+| `top_p` | 0.9 |
 
-## Конфигурация модели
+Генерация останавливается при EOS. KV cache не реализован, поэтому каждый следующий
+токен пересчитывает текущий контекст — для демонстрационного проекта это допустимо.
 
-Основные параметры в `config.py`:
+## Checkpoint
 
-```python
-ModelConfig(
-    vocab_size=50257,     # GPT-2 BPE tokenizer
-    d_model=512,          # Hidden size
-    n_heads=8,            # Attention heads
-    n_layers=28,          # Transformer blocks
-    max_seq_len=512,      # Максимальная длина контекста
-    ff_mult=4,            # FFN expansion ratio
-    dropout=0.1,          # Dropout rate
-    rope=True,            # Rotary embeddings
-)
-```
-
-Расчёт параметров (RoPE, без positional embedding):
-
-```
-embeddings:  50257 × 512         =    25,731,584
-per layer:   4×512² + 2×4×512² + 4×512 = 3,147,776
-total:       25,731,584 + 28×3,147,776 = 113,869,312 (~114M)
-```
-
-## Системные требования
-
-- **GPU:** NVIDIA L40S (12 GB VRAM) или совместимая с CUDA 7.5+
-- **RAM:** 32 GB
-- **Python:** 3.10+
-- **PyTorch:** 2.4+ (CUDA 12.6)
-- **BF16:** рекомендуется (нативная поддержка на Ada Lovelace / Hopper)
-
-CPU-режим доступен автоматически при отсутствии CUDA.
-
-## Формат чекпоинтов
-
-Чекпоинты сохраняются как `step_XXXXXX_loss_XXXX.pt` и содержат:
+Checkpoint содержит:
 
 ```python
 {
@@ -163,4 +149,15 @@ CPU-режим доступен автоматически при отсутст
 }
 ```
 
-Ссылка `checkpoints/latest.pt` всегда указывает на последний сохранённый чекпоинт.
+Возобновление обучения из checkpoint пока не реализовано; optimizer state сохраняется
+для будущего добавления resume.
+
+## Тесты
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Тесты проверяют бинарный формат, формирование input/target chunks, подсчёт параметров,
+RoPE и learned positions, activation checkpointing, ограничение контекста, top-p mapping
+и удаление старых checkpoint-файлов.

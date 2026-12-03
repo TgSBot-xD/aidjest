@@ -1,52 +1,57 @@
 """Конфигурация проекта."""
 
 from dataclasses import dataclass, field
-from typing import Optional
 
 
 @dataclass
 class ModelConfig:
     """Параметры архитектуры модели."""
-    vocab_size: int = 50_257        # Размер словаря BPE (gpt2 tokenizer)
-    d_model: int = 512              # Hidden size
-    n_heads: int = 8                # Количество attention heads
-    n_layers: int = 28              # Количество слоёв
-    max_seq_len: int = 512          # Максимальная длина последовательности
-    ff_mult: int = 4                # multiplier для FFN (d_ff = mult * d_model)
-    dropout: float = 0.1            # Dropout rate
-    rope: bool = True               # Rotary positional embeddings
+
+    vocab_size: int = 50_257
+    d_model: int = 512
+    n_heads: int = 8
+    n_layers: int = 28
+    max_seq_len: int = 512
+    ff_mult: int = 4
+    dropout: float = 0.1
+    rope: bool = True
 
 
 @dataclass
 class DataConfig:
     """Настройки датасета."""
-    data_dir: str = "data"          # Каталог с токенизированными данными
-    train_file: str = "train.bin"   # Имя файла обучающей выборки
-    val_file: str = "val.bin"      # Имя файла валидационной выборки
-    pad_id: int = 0                 # ID токена для padding
+
+    data_dir: str = "data"
+    train_file: str = "train.bin"
+    val_file: str = "val.bin"
+    pad_id: int = 0
 
 
 @dataclass
 class TrainConfig:
     """Настройки обучения."""
-    output_dir: str = "checkpoints"  # Каталог для чекпоинтов
-    batch_size: int = 16            # Batch size на GPU
-    seq_len: int = 512              # Длина последовательности
-    epochs: int = 3                 # Количество эпох
-    lr: float = 3e-3                # Начальная learning rate
-    warmup_ratio: float = 0.1       # Пропорция warmup
-    weight_decay: float = 0.1       # Weight decay
-    max_grad_norm: float = 1.0      # Clip gradient norm
-    logging_steps: int = 50         # Логирование каждые N шагов
-    save_steps: int = 500           # Сохранять чекпоинт каждые N шагов
-    device: str = "cuda"            # device (cuda = CUDA)
-    precision: str = "bf16"         # bf16 / fp16 / fp32 (bf16 рекомендуется для Ada)
-    seed: int = 42                  # Random seed
+
+    output_dir: str = "checkpoints"
+    batch_size: int = 8
+    seq_len: int = 512
+    epochs: int = 3
+    lr: float = 3e-4
+    warmup_ratio: float = 0.1
+    weight_decay: float = 0.1
+    max_grad_norm: float = 1.0
+    logging_steps: int = 50
+    save_steps: int = 500
+    validation_batches: int = 50
+    keep_checkpoints: int = 2
+    device: str = "cuda"
+    precision: str = "bf16"
+    seed: int = 42
 
 
 @dataclass
 class GenerateConfig:
     """Настройки генерации."""
+
     checkpoint: str = "checkpoints/latest.pt"
     prompt: str = "Hello"
     max_new_tokens: int = 100
@@ -58,6 +63,7 @@ class GenerateConfig:
 @dataclass
 class Config:
     """Общий конфиг."""
+
     model: ModelConfig = field(default_factory=ModelConfig)
     data: DataConfig = field(default_factory=DataConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
@@ -65,29 +71,22 @@ class Config:
 
     @property
     def n_params(self) -> int:
-        """Общее количество параметров."""
+        """Точное число параметров для текущей конфигурации."""
         m = self.model
-        # Embedding + self-attention + FFN + layer norm biases
-        # Embedding: vocab * d_model * 2 (wte + wpe, если не rope)
-        # Attention: 4 * d_model^2 (q,k,v + o_proj)
-        # FFN: 2 * ff_mult * d_model^2
-        # Biases: 4 * d_model
-        embed = 2 * m.vocab_size * m.d_model  # wte + wpe
-        attn = 4 * m.d_model * m.d_model
-        ffn = 2 * m.ff_mult * m.d_model * m.d_model
-        biases = 4 * m.d_model
-        per_layer = attn + ffn + biases
-        return embed + per_layer * m.n_layers
-
-    def __post_init__(self):
-        if self.model.rope:
-            # Без wpe при rotary
-            self.__dict__["_n_params_cached"] = (
-                self.model.vocab_size * self.model.d_model  # wte only
-                + (4 * self.model.d_model**2 + 2 * self.model.ff_mult * self.model.d_model**2 + 4 * self.model.d_model)
-                * self.model.n_layers
-            )
+        token_embedding = m.vocab_size * m.d_model
+        position_embedding = 0 if m.rope else m.max_seq_len * m.d_model
+        attention = 4 * m.d_model**2
+        feed_forward = 2 * m.ff_mult * m.d_model**2
+        norms = 2 * m.d_model
+        final_norm = m.d_model
+        return (
+            token_embedding
+            + position_embedding
+            + m.n_layers * (attention + feed_forward + norms)
+            + final_norm
+        )
 
     @property
     def n_params_cached(self) -> int:
-        return getattr(self, "_n_params_cached", self.n_params)
+        """Обратная совместимость со старым именем свойства."""
+        return self.n_params
