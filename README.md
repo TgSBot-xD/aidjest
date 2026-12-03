@@ -109,11 +109,35 @@ python train.py \
 | `keep_checkpoints` | 2 | Число сохраняемых `step_*.pt` файлов |
 
 В конце обучения всегда выполняется полная validation. `latest.pt` является симлинком
-на последний checkpoint. Старые `step_*.pt` автоматически удаляются согласно
-`keep_checkpoints`.
+на последний checkpoint. Перед новой записью код сохраняет последний рабочий файл и
+удаляет лишние старые checkpoints, затем проверяет свободное место. Новый checkpoint
+сначала записывается в `*.pt.tmp` и публикуется атомарным переименованием, поэтому
+оборванная запись не выглядит как готовый `.pt`. После успешного сохранения остаётся
+не более `keep_checkpoints` файлов.
 
 Лог содержит loss, learning rate, tokens/sec и пиковое выделение VRAM. При FP16
 используется `GradScaler`; BF16 работает без scaling.
+
+### Если диск уже заполнен checkpoints
+
+Остановите обучение и сохраните файл, на который указывает `latest.pt`, удалив только
+остальные checkpoints:
+
+```bash
+cd /root/aidjest
+set -euo pipefail
+latest_target="$(readlink -f -- checkpoints/latest.pt)"
+test -f "$latest_target"
+echo "Keeping: $latest_target"
+find checkpoints -maxdepth 1 -type f -name 'step_*.pt' \
+  ! -samefile "$latest_target" -print -delete
+find checkpoints -maxdepth 1 -type f -name 'step_*.pt.tmp' -print -delete
+df -h .
+```
+
+Если `test -f` завершился ошибкой, не запускайте `find`: сначала вручную выберите
+последний заведомо исправный checkpoint. Файл, во время записи которого появилась
+ошибка `No space left on device`, нельзя считать исправным.
 
 ## Генерация
 
@@ -161,3 +185,4 @@ python -m unittest discover -s tests -v
 Тесты проверяют бинарный формат, формирование input/target chunks, подсчёт параметров,
 RoPE и learned positions, activation checkpointing, ограничение контекста, top-p mapping
 и удаление старых checkpoint-файлов.
+

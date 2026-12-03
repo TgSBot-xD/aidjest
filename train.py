@@ -3,6 +3,7 @@
 import contextlib
 import math
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -151,32 +152,122 @@ def evaluate(
     return total_loss / total_tokens
 
 
-def _prune_checkpoints(output_dir: str, keep_checkpoints: int) -> None:
-    if keep_checkpoints < 1:
-        raise ValueError("keep_checkpoints must be at least 1")
-    checkpoints = sorted(
+def _checkpoint_files(output_dir: str) -> list[Path]:
+    """Return completed checkpoints ordered from oldest to newest."""
+    return sorted(
         Path(output_dir).glob("step_*.pt"),
         key=lambda path: (path.stat().st_mtime_ns, path.name),
     )
-    for old_checkpoint in checkpoints[:-keep_checkpoints]:
-        old_checkpoint.unlink()
+
+
+def _latest_checkpoint_target(
+    output_dir: str, checkpoints: list[Path]
+) -> Path | None:
+    """Find the step file referenced by latest.pt, including hard links."""
+    latest = Path(output_dir) / "latest.pt"
+    if not latest.exists():
+        return None
+    for checkpoint in checkpoints:
+        try:
+            if latest.samefile(checkpoint):
+                return checkpoint
+        except OSError:
+            continue
+    return None
+
+
+def _remove_temporary_checkpoints(output_dir: str) -> None:
+    """Remove files left by an interrupted atomic checkpoint write."""
+    for temporary in Path(output_dir).glob("step_*.pt.tmp"):
+        temporary.unlink(missing_ok=True)
+
+
+def _prune_checkpoints(
+    output_dir: str,
+    keep_checkpoints: int,
+    protected: Path | None = None,
+) -> None:
+    if keep_checkpoints < 1:
+        raise ValueError("keep_checkpoints must be at least 1")
+    checkpoints = _checkpoint_files(output_dir)
+    retained: list[Path] = []
+    if protected in checkpoints:
+        retained.append(protected)
+    for checkpoint in reversed(checkpoints):
+        if checkpoint not in retained:
+            retained.append(checkpoint)
+        if len(retained) >= keep_checkpoints:
+            break
+
+    retained_set = set(retained)
+    for old_checkpoint in checkpoints:
+        if old_checkpoint not in retained_set:
+            old_checkpoint.unlink()
+
+
+def _ensure_checkpoint_space(output_dir: str, expected_bytes: int | None) -> None:
+    """Fail before serialization when the previous checkpoint cannot fit."""
+    if expected_bytes is None:
+        return
+    safety_margin = max(64 * 1024**2, expected_bytes // 10)
+    required_bytes = expected_bytes + safety_margin
+    free_bytes = shutil.disk_usage(output_dir).free
+    if free_bytes < required_bytes:
+        required_gib = required_bytes / 1024**3
+        free_gib = free_bytes / 1024**3
+        raise OSError(
+            f"Not enough disk space for an atomic checkpoint: "
+            f"need about {required_gib:.2f} GiB, have {free_gib:.2f} GiB. "
+            "Delete old step_*.pt files, but keep the target of latest.pt."
+        )
+
+
+def _prepare_checkpoint_directory(output_dir: str, keep_checkpoints: int) -> None:
+    """Clean interrupted writes and enforce retention before training starts."""
+    os.makedirs(output_dir, exist_ok=True)
+    _remove_temporary_checkpoints(output_dir)
+    checkpoints = _checkpoint_files(output_dir)
+    protected = _latest_checkpoint_target(output_dir, checkpoints)
+    _prune_checkpoints(output_dir, keep_checkpoints, protected=protected)
 
 
 def save_checkpoint(model, optimizer, step: int, loss: float, config: Config) -> str:
-    """Сохранить checkpoint и оставить только последние N файлов."""
+    """Atomically save a checkpoint while retaining the last known-good file."""
     os.makedirs(config.train.output_dir, exist_ok=True)
+    _remove_temporary_checkpoints(config.train.output_dir)
+
+    existing = _checkpoint_files(config.train.output_dir)
+    previous = _latest_checkpoint_target(config.train.output_dir, existing)
+    if previous is None and existing:
+        previous = existing[-1]
+    expected_bytes = previous.stat().st_size if previous is not None else None
+
+    # Free old checkpoints before writing the new one. Always preserve at least
+    # one previous file so a failed save cannot destroy the last recovery point.
+    previous_to_keep = max(1, config.train.keep_checkpoints - 1)
+    _prune_checkpoints(
+        config.train.output_dir,
+        previous_to_keep,
+        protected=previous,
+    )
+    _ensure_checkpoint_space(config.train.output_dir, expected_bytes)
+
     filename = f"step_{step:06d}_loss_{loss:.4f}.pt"
     path = os.path.join(config.train.output_dir, filename)
-    torch.save(
-        {
-            "step": step,
-            "loss": loss,
-            "model_state": model.state_dict(),
-            "optimizer_state": optimizer.state_dict(),
-            "config": config,
-        },
-        path,
-    )
+    temporary_path = f"{path}.tmp"
+    checkpoint = {
+        "step": step,
+        "loss": loss,
+        "model_state": model.state_dict(),
+        "optimizer_state": optimizer.state_dict(),
+        "config": config,
+    }
+    try:
+        torch.save(checkpoint, temporary_path)
+        os.replace(temporary_path, path)
+    except BaseException:
+        Path(temporary_path).unlink(missing_ok=True)
+        raise
 
     latest = os.path.join(config.train.output_dir, "latest.pt")
     temporary_link = f"{latest}.tmp"
@@ -212,6 +303,10 @@ def main(cfg: Config = None, **kwargs):
         cfg = Config()
     _apply_overrides(cfg, kwargs)
     _validate_config(cfg)
+    _prepare_checkpoint_directory(
+        cfg.train.output_dir,
+        cfg.train.keep_checkpoints,
+    )
 
     torch.manual_seed(cfg.train.seed)
     device = torch.device(cfg.train.device)
@@ -375,3 +470,4 @@ if __name__ == "__main__":
     from fire import Fire
 
     Fire(main)
+
