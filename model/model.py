@@ -1,8 +1,9 @@
 """Decoder-only Transformer модель (~100M параметров)."""
 
-import math
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from config import ModelConfig
 
@@ -39,24 +40,21 @@ class RotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, d_model, 2).float() / d_model))
         self.register_buffer("inv_freq", inv_freq)
 
-    def forward(self, x: torch.Tensor, seq_len: int):
-        """
-        x: (batch, seq_len, d_model)
-        Returns rotary embeddings applied to x.
-        """
+    def forward(self, x: torch.Tensor, seq_len: int) -> torch.Tensor:
+        """Apply RoPE to a tensor shaped (batch, heads, seq_len, head_dim)."""
         t = torch.arange(seq_len, device=x.device, dtype=self.inv_freq.dtype)
-        freqs = torch.outer(t, self.inv_freq)  # (seq_len, d_model//2)
-        emb = torch.cat([freqs, freqs], dim=-1)  # (seq_len, d_model)
+        freqs = torch.outer(t, self.inv_freq)  # (seq_len, head_dim // 2)
 
-        # Apply rotary embedding
-        cos = emb.cos().unsqueeze(0).unsqueeze(0)  # (1, 1, seq_len, d_model)
-        sin = emb.sin().unsqueeze(0).unsqueeze(0)
+        # Keep the autocast dtype so Q/K stay eligible for fused SDPA kernels.
+        cos = freqs.cos().to(dtype=x.dtype)[None, None, :, :]
+        sin = freqs.sin().to(dtype=x.dtype)[None, None, :, :]
 
         x_even = x[..., 0::2]
         x_odd = x[..., 1::2]
-        x_rotated = torch.cat([-x_odd, x_even], dim=-1)
+        rotated_even = x_even * cos - x_odd * sin
+        rotated_odd = x_even * sin + x_odd * cos
 
-        return x * cos + x_rotated * sin
+        return torch.stack((rotated_even, rotated_odd), dim=-1).flatten(-2)
 
 
 class Attention(nn.Module):
@@ -77,7 +75,7 @@ class Attention(nn.Module):
         self.rope = RotaryEmbedding(self.d_k, config.max_seq_len)
         self.dropout = nn.Dropout(config.dropout)
 
-    def forward(self, x: torch.Tensor, use_checkpoint: bool = False):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, T, D = x.shape
 
         # Project Q, K, V
@@ -94,18 +92,19 @@ class Attention(nn.Module):
         q = self.rope(q, T)
         k = self.rope(k, T)
 
-        # Scaled dot-product attention
-        scale = 1.0 / math.sqrt(self.d_k)
-        scores = (q @ k.transpose(-2, -1)) * scale
-        # Causal mask
-        causal = torch.triu(torch.ones(T, T, device=x.device), diagonal=1).bool()
-        scores = scores.masked_fill(causal.unsqueeze(0).unsqueeze(0), float("-inf"))
-        attn = torch.softmax(scores, dim=-1)
-        attn = self.dropout(attn)
+        # Fused SDPA avoids materializing the full (B, heads, T, T) matrix
+        # when a compatible CUDA kernel is available.
+        out = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=None,
+            dropout_p=self.dropout.p if self.training else 0.0,
+            is_causal=True,
+        )
 
-        out = (attn @ v).transpose(1, 2).contiguous().view(B, T, D)
-        out = self.o_proj(out)
-        return out
+        out = out.transpose(1, 2).contiguous().view(B, T, D)
+        return self.o_proj(out)
 
 
 class FeedForward(nn.Module):
@@ -136,8 +135,8 @@ class Block(nn.Module):
         self.ffn_norm = RMSNorm(config.d_model)
         self.ffn = FeedForward(config)
 
-    def forward(self, x: torch.Tensor, use_checkpoint: bool = False) -> torch.Tensor:
-        x = x + self.attn(self.attn_norm(x), use_checkpoint)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.attn_norm(x))
         x = x + self.ffn(self.ffn_norm(x))
         return x
 
@@ -185,14 +184,15 @@ class Transformer(nn.Module):
         input_ids: (batch, seq_len) — token IDs
         Returns: (batch, seq_len, vocab_size) — logits
         """
-        B, T = input_ids.shape
-
         # Token embeddings
         x = self.wte(input_ids)  # (B, T, d_model)
 
         # Transformer blocks
         for block in self.blocks:
-            x = block(x, use_checkpoint=use_checkpoint)
+            if use_checkpoint and self.training:
+                x = checkpoint(block, x, use_reentrant=False)
+            else:
+                x = block(x)
 
         # Final norm + logits
         x = self.ln_f(x)
