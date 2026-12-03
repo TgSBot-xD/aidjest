@@ -1,21 +1,14 @@
-# Core
-torch>=2.4.0
-torchvision>=0.19.0
-# DirectML (AMD GPU on Windows)
-# pip install torch-directml
+# Native Windows AMD GPU backend. This package installs its compatible
+# torch/torchvision versions; do not upgrade torch independently.
+torch-directml==0.2.5.dev240914; platform_system == "Windows"
 
-# Data & tokenization
-datasets>=2.14.0
-tiktoken>=0.7.0
-huggingface_hub>=0.24.0
+# CPU/CUDA fallback for non-Windows development and tests.
+torch>=2.4.1,<2.5; platform_system != "Windows"
 
-# Training
-accelerate>=0.34.0
+# Data and tokenization
+datasets>=2.14.0,<5.0
+tiktoken>=0.7.0,<1.0
+numpy>=1.26.0,<3.0
 
-# Utilities
-tqdm>=4.66.0
-fire>=0.6.0  # CLI argument parsing
-numpy>=1.26.0
-
-# Optional: wandb for logging
-# wandb>=0.18.0
+# CLI
+fire>=0.6.0,<1.0

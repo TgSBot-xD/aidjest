@@ -1,165 +1,144 @@
 # aidjest
 
-Обучение Decoder-only Transformer модели (~114M параметров) с нуля на AMD GPU (ROCm).
+Экспериментальный decoder-only Transformer для проверки полного цикла обучения с
+нуля. Ветка `main` ориентирована на **Windows + AMD Radeon + DirectML** и проверена
+на Radeon RX 6750 XT.
 
-## Архитектура
+Конфигурация по умолчанию содержит `113 841 152` параметра: 28 слоёв,
+`d_model=512`, 8 attention heads, контекст 512, RoPE, RMSNorm, GELU FFN и общий
+вес token embedding / `lm_head`.
 
-- Decoder-only Transformer (GPT-style) с RMSNorm и RoPE
-- ~114M параметров (28 слоёв)
-- `d_model=512`, 28 слоёв, 8 attention heads
-- Rotary Positional Embeddings (RoPE)
-- Byte-Level BPE-токенизатор (tiktoken, gpt2, vocab=50257)
-- Weight tying между embedding и lm_head
-- GELU-активация в FFN, causal masked attention
+## Что исправлено для DirectML
 
-## Структура проекта
+- вычисления модели выполняются на `privateuseone:0` (DirectML), а не на CPU;
+- используется явный causal attention: fused CUDA SDPA на DirectML недоступен;
+- собственный `DMLAdamW` заменяет неподдерживаемый `aten::lerp` на эквивалентные
+  `mul_` + `add_`, поэтому шаг оптимизатора не вызывает известный CPU-fallback;
+- обучение идёт в FP32: CUDA AMP и `torch.cuda.*` не вызываются;
+- activation checkpointing реально включён и уменьшает расход памяти;
+- `latest.pt` создаётся как NTFS hard link, а при невозможности — как копия;
+  права администратора для Windows symlink не нужны;
+- sampling при генерации выполняется на CPU, но forward модели остаётся на GPU.
 
-```
-aidjest/
-├── config.py          # Конфигурация (модель, данные, обучение, генерация)
-├── train.py           # Скрипт обучения с AMP и чекпоинтами
-├── generate.py        # Генерация текста из обученной модели
-├── requirements.txt   # Зависимости
-├── scripts/
-│   ├── download_dataset.py  # Скачивание и токенизация датасетов
-│   └── quickstart.sh         # Быстрый старт
-├── model/
-│   └── model.py       # Transformer, Attention, RMSNorm, RoPE, FFN
-├── data/
-│   └── dataset.py     # Токенизатор, загрузка и чанки данных
-├── checkpoints/       # Чекпоинты (step_XXXXXX_loss_XXXX.pt)
-└── data/              # Токенизированные данные (.bin)
-```
+Проверенная комбинация окружения:
 
-## Установка
-
-```bash
-cd aidjest
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+```text
+Windows
+Python 3.12
+torch 2.4.1+cu121
+torch-directml 0.2.5.dev240914
+device privateuseone:0
 ```
 
-ROCm-версия PyTorch (для AMD GPU):
+Суффикс `+cu121` в имени установленного PyTorch не означает, что AMD-карта
+использует CUDA: размещение тензоров на `privateuseone:0` передаёт вычисления
+backend-у DirectML. Не обновляйте `torch` отдельно от `torch-directml`: плагин
+привязан к совместимой версии PyTorch.
 
-```bash
-pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm6.2
+## Установка на Windows
+
+```powershell
+git clone https://github.com/TgSBot-xD/aidjest.git
+Set-Location aidjest
+
+py -3.12 -m venv venv
+.\venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install --timeout 3000 --retries 10 -r requirements.txt
 ```
 
-## Подготовка данных
+Проверка DirectML:
 
-Скачать и токенизировать встроенный датасет:
-
-```bash
-python scripts/download_dataset.py --dataset wikitext_2 --output data
+```powershell
+python -c "import torch, torch_directml; d=torch_directml.device(); x=torch.ones(4, device=d); print(d, x)"
 ```
 
-Доступные датасеты:
+Ожидаемое устройство: `privateuseone:0`.
 
-| Имя | Описание | Размер |
-|-----|----------|--------|
-| `wikitext_2` | Wikipedia, быстрый старт | ~2M токенов |
-| `wikitext_103` | Wikipedia, полный | ~103M токенов |
-| `enron` | Корпус email | ~1M токенов |
+## Быстрый запуск
 
-Или использовать свой файл:
+Полный сценарий установки, WikiText-2, одной эпохи и генерации:
 
-```bash
-python scripts/download_dataset.py --dataset /path/to/text.txt --output data
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\quickstart.ps1
 ```
 
-Скрипт автоматически скачает архив, извлечёт его, токенизирует через GPT-2 BPE и сохранит в бинарный формат с разбиением 90/10 train/val.
+Если Hugging Face недоступен, подготовьте обычный UTF-8 текстовый файл и выполните:
+
+```powershell
+python scripts\download_dataset.py --dataset C:\path\to\text.txt --output data
+```
+
+Для WikiText вручную:
+
+```powershell
+python scripts\download_dataset.py --dataset wikitext_2 --output data
+# или более крупный набор:
+python scripts\download_dataset.py --dataset wikitext_103 --output data
+```
+
+Скрипт создаёт `train.bin` и `val.bin` с разбиением 90/10. Загрузчик проверяет
+magic-заголовок, число токенов и фактическую длину payload.
 
 ## Обучение
 
-```bash
-python train.py
+Сначала рекомендуется короткая проверка всей цепочки:
+
+```powershell
+python train.py --batch_size 1 --seq_len 64 --epochs 1 --logging_steps 10 --save_steps 100
 ```
 
-Переопределение параметров через CLI (используется [Fire](https://github.com/google/python-fire)):
+Затем запуск с контекстом 512:
 
-```bash
-python train.py --batch_size 16 --seq_len 512 --epochs 3 --lr 1e-3
+```powershell
+python train.py --batch_size 1 --seq_len 512 --epochs 1 --lr 3e-4
 ```
 
-Доступные аргументы:
+Основные параметры:
 
 | Параметр | По умолчанию | Описание |
-|----------|-------------|----------|
-| `batch_size` | 16 | Размер батча на GPU |
-| `seq_len` | 512 | Длина последовательности |
+|---|---:|---|
+| `device` | `directml` | `directml`, `cuda`, `cpu` или `auto` |
+| `precision` | `fp32` | DirectML требует `fp32` |
+| `batch_size` | 1 | Размер batch; безопасный старт для 12 GiB |
+| `seq_len` | 512 | Длина input и target |
 | `epochs` | 3 | Количество эпох |
-| `lr` | 0.003 | Начальная learning rate |
-| `warmup_ratio` | 0.1 | Пропорция linear warmup |
-| `weight_decay` | 0.1 | Weight decay (AdamW) |
-| `precision` | fp16 | fp16 / bf16 / fp32 |
-| `device` | cuda | cuda (ROCm) / cpu |
+| `lr` | `3e-4` | Максимальный learning rate |
+| `warmup_ratio` | 0.1 | Доля linear warmup |
+| `weight_decay` | 0.1 | Decoupled weight decay |
+| `max_grad_norm` | 1.0 | Gradient clipping; `<=0` отключает |
+| `logging_steps` | 50 | Интервал логирования |
+| `save_steps` | 500 | Интервал validation/checkpoint |
+| `validation_batches` | 50 | Батчи периодической validation; `0` — все |
+| `keep_checkpoints` | 2 | Число сохраняемых `step_*.pt` |
 
-Во время обучения:
-- Логирование каждые 50 шагов (loss, LR, tokens/sec)
-- Чекпоинты сохраняются каждые 500 шагов
-- Валидация и автосохранение лучшего чекпоинта
+`dropout=0` выбран намеренно: PyTorch checkpointing не умеет корректно сохранять
+RNG-состояние DirectML при пересчёте activations. Если на DirectML включить dropout,
+код завершится с явной ошибкой вместо незаметно неверных градиентов.
 
 ## Генерация
 
-```bash
-python generate.py --checkpoint checkpoints/latest.pt --prompt "The quick brown fox"
+```powershell
+python generate.py --checkpoint checkpoints\latest.pt --prompt "The quick brown fox"
 ```
 
-Параметры генерации:
+Архитектура берётся из checkpoint, веса загружаются строго, а рабочий контекст
+ограничивается `max_seq_len`. Доступны `max_new_tokens`, `temperature` и `top_p`.
+KV cache пока не реализован, поэтому генерация демонстрационная и небыстрая.
 
-| Параметр | По умолчанию | Описание |
-|----------|-------------|----------|
-| `max_new_tokens` | 100 | Максимум новых токенов |
-| `temperature` | 0.8 | Температура выборки |
-| `top_p` | 0.9 | Nucleus sampling порог |
+## Тесты
 
-## Конфигурация модели
-
-Основные параметры в `config.py`:
-
-```python
-ModelConfig(
-    vocab_size=50257,     # GPT-2 BPE tokenizer
-    d_model=512,          # Hidden size
-    n_heads=8,            # Attention heads
-    n_layers=28,          # Transformer blocks
-    max_seq_len=512,      # Максимальная длина контекста
-    ff_mult=4,            # FFN expansion ratio
-    dropout=0.1,          # Dropout rate
-    rope=True,            # Rotary embeddings
-)
+```powershell
+python -m unittest discover -s tests -v
 ```
 
-Расчёт параметров (RoPE, без positional embedding):
+Тесты проверяют формат данных, input/target chunks, точный подсчёт параметров,
+forward/backward, RoPE, learned positions, checkpointing, top-p mapping,
+checkpoint retention и математическое соответствие `DMLAdamW` стандартному AdamW.
 
-```
-embeddings:  50257 × 512         =    25,731,584
-per layer:   4×512² + 2×4×512² + 4×512 = 3,147,776
-total:       25,731,584 + 28×3,147,776 = 113,869,312 (~114M)
-```
+## Ограничения
 
-## Системные требования
-
-- **GPU:** AMD RX 6750 XT (12 GB VRAM) через ROCm
-- **RAM:** 32 GB
-- **Python:** 3.10+
-- **PyTorch:** 2.4+ (ROCm)
-
-CPU-режим доступен автоматически при отсутствии CUDA/ROCm.
-
-## Формат чекпоинтов
-
-Чекпоинты сохраняются как `step_XXXXXX_loss_XXXX.pt` и содержат:
-
-```python
-{
-    "step": int,
-    "loss": float,
-    "model_state": state_dict,
-    "optimizer_state": state_dict,
-    "config": Config,
-}
-```
-
-Ссылка `checkpoints/latest.pt` всегда указывает на последний сохранённый чекпоинт.
+- DirectML не равен ROCm/CUDA по полноте операторов и производительности;
+- скорость полного обучения 114M-модели на RX 6750 XT заранее не гарантируется;
+- телеметрия занятой VRAM через `torch.cuda` для DirectML недоступна;
+- resume обучения из checkpoint пока не реализован, хотя optimizer state сохраняется.

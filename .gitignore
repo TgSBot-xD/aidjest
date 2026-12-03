@@ -1,4 +1,4 @@
-# Virtual environment
+# Virtual environments
 .venv/
 venv/
 env/
@@ -12,15 +12,14 @@ build/
 
 # Model checkpoints (can be GB)
 checkpoints/
-
-# Tokenized data (large binary files)
-data/*.bin
-data/*.raw.txt
-data/.hf_cache/
-
-# PyTorch artifacts
 *.pt
 *.pth
+
+# Tokenized/downloaded data while preserving data/*.py source files
+data/*.bin
+data/*_raw.txt
+data/.hf_cache/
+data_*/
 
 # IDE
 .vscode/

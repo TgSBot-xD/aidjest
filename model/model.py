@@ -1,70 +1,67 @@
-"""Decoder-only Transformer модель (~100M параметров)."""
+"""Decoder-only Transformer модель (~114M параметров)."""
 
 import math
+
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from config import ModelConfig
 
 
-# ---------------------------------------------------------------------------
-# Layers
-# ---------------------------------------------------------------------------
-
 class RMSNorm(nn.Module):
-    """Root Mean Square Layer Normalization (GPT-3 style)."""
+    """Root Mean Square Layer Normalization."""
 
     def __init__(self, d_model: int, eps: float = 1e-5):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(d_model))
 
-    def _norm(self, x: torch.Tensor) -> torch.Tensor:
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self._norm(x) * self.weight
+        input_dtype = x.dtype
+        x_float = x.float()
+        normalized = x_float * torch.rsqrt(
+            x_float.pow(2).mean(-1, keepdim=True) + self.eps
+        )
+        return (normalized * self.weight.float()).to(dtype=input_dtype)
 
 
 class RotaryEmbedding(nn.Module):
     """Rotary Positional Embeddings (RoPE)."""
 
-    def __init__(self, d_model: int, max_seq_len: int, base: float = 10000.0):
+    def __init__(self, head_dim: int, max_seq_len: int, base: float = 10000.0):
         super().__init__()
-        self.d_model = d_model
+        if head_dim % 2 != 0:
+            raise ValueError("RoPE requires an even attention head dimension")
+        self.head_dim = head_dim
         self.max_seq_len = max_seq_len
-        self.base = base
-
-        # Precompute inv_freq
-        inv_freq = 1.0 / (base ** (torch.arange(0, d_model, 2).float() / d_model))
+        inv_freq = 1.0 / (
+            base ** (torch.arange(0, head_dim, 2).float() / head_dim)
+        )
         self.register_buffer("inv_freq", inv_freq)
 
-    def forward(self, x: torch.Tensor, seq_len: int):
-        """
-        x: (batch, seq_len, d_model)
-        Returns rotary embeddings applied to x.
-        """
+    def forward(self, x: torch.Tensor, seq_len: int) -> torch.Tensor:
+        """Apply RoPE to (batch, heads, seq_len, head_dim)."""
         t = torch.arange(seq_len, device=x.device, dtype=self.inv_freq.dtype)
-        freqs = torch.outer(t, self.inv_freq)  # (seq_len, d_model//2)
-        emb = torch.cat([freqs, freqs], dim=-1)  # (seq_len, d_model)
-
-        # Apply rotary embedding
-        cos = emb.cos().unsqueeze(0).unsqueeze(0)  # (1, 1, seq_len, d_model)
-        sin = emb.sin().unsqueeze(0).unsqueeze(0)
+        freqs = torch.outer(t, self.inv_freq)
+        cos = freqs.cos().to(dtype=x.dtype)[None, None, :, :]
+        sin = freqs.sin().to(dtype=x.dtype)[None, None, :, :]
 
         x_even = x[..., 0::2]
         x_odd = x[..., 1::2]
-        x_rotated = torch.cat([-x_odd, x_even], dim=-1)
-
-        return x * cos + x_rotated * sin
+        rotated_even = x_even * cos - x_odd * sin
+        rotated_odd = x_even * sin + x_odd * cos
+        return torch.stack((rotated_even, rotated_odd), dim=-1).flatten(-2)
 
 
 class Attention(nn.Module):
-    """Multi-head self-attention with RoPE."""
+    """Multi-head causal self-attention."""
 
     def __init__(self, config: ModelConfig):
         super().__init__()
-        assert config.d_model % config.n_heads == 0
+        if config.d_model % config.n_heads != 0:
+            raise ValueError("d_model must be divisible by n_heads")
         self.d_model = config.d_model
         self.n_heads = config.n_heads
         self.d_k = config.d_model // config.n_heads
@@ -73,43 +70,60 @@ class Attention(nn.Module):
         self.k_proj = nn.Linear(config.d_model, config.d_model, bias=False)
         self.v_proj = nn.Linear(config.d_model, config.d_model, bias=False)
         self.o_proj = nn.Linear(config.d_model, config.d_model, bias=False)
-
-        self.rope = RotaryEmbedding(self.d_k, config.max_seq_len)
+        self.rope = (
+            RotaryEmbedding(self.d_k, config.max_seq_len) if config.rope else None
+        )
         self.dropout = nn.Dropout(config.dropout)
 
-    def forward(self, x: torch.Tensor, use_checkpoint: bool = False):
-        B, T, D = x.shape
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        batch_size, seq_len, d_model = x.shape
 
-        # Project Q, K, V
         q = self.q_proj(x)
         k = self.k_proj(x)
         v = self.v_proj(x)
 
-        # Reshape for multi-head: (B, T, nh, d_k) -> (B, nh, T, d_k)
-        q = q.view(B, T, self.n_heads, self.d_k).transpose(1, 2)
-        k = k.view(B, T, self.n_heads, self.d_k).transpose(1, 2)
-        v = v.view(B, T, self.n_heads, self.d_k).transpose(1, 2)
+        q = q.view(batch_size, seq_len, self.n_heads, self.d_k).transpose(1, 2)
+        k = k.view(batch_size, seq_len, self.n_heads, self.d_k).transpose(1, 2)
+        v = v.view(batch_size, seq_len, self.n_heads, self.d_k).transpose(1, 2)
 
-        # Apply RoPE
-        q = self.rope(q, T)
-        k = self.rope(k, T)
+        if self.rope is not None:
+            q = self.rope(q, seq_len)
+            k = self.rope(k, seq_len)
 
-        # Scaled dot-product attention
-        scale = 1.0 / math.sqrt(self.d_k)
-        scores = (q @ k.transpose(-2, -1)) * scale
-        # Causal mask
-        causal = torch.triu(torch.ones(T, T, device=x.device), diagonal=1).bool()
-        scores = scores.masked_fill(causal.unsqueeze(0).unsqueeze(0), float("-inf"))
-        attn = torch.softmax(scores, dim=-1)
-        attn = self.dropout(attn)
-
-        out = (attn @ v).transpose(1, 2).contiguous().view(B, T, D)
-        out = self.o_proj(out)
-        return out
+        if q.device.type == "privateuseone":
+            # torch-directml does not provide PyTorch's fused SDPA kernels. The
+            # explicit path uses operators verified on the DirectML backend.
+            scores = (q @ k.transpose(-2, -1)) * (self.d_k**-0.5)
+            causal_mask = torch.triu(
+                torch.ones(
+                    seq_len,
+                    seq_len,
+                    device=x.device,
+                    dtype=torch.bool,
+                ),
+                diagonal=1,
+            )
+            scores = scores.masked_fill(
+                causal_mask[None, None, :, :], float("-inf")
+            )
+            probabilities = torch.softmax(scores, dim=-1)
+            probabilities = self.dropout(probabilities)
+            out = probabilities @ v
+        else:
+            out = F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=None,
+                dropout_p=self.dropout.p if self.training else 0.0,
+                is_causal=True,
+            )
+        out = out.transpose(1, 2).contiguous().view(batch_size, seq_len, d_model)
+        return self.o_proj(out)
 
 
 class FeedForward(nn.Module):
-    """GELU activation FFN."""
+    """GELU feed-forward network."""
 
     def __init__(self, config: ModelConfig):
         super().__init__()
@@ -120,14 +134,13 @@ class FeedForward(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.c_fc(x)
-        x = torch.nn.functional.gelu(x, approximate="tanh")
+        x = F.gelu(x, approximate="tanh")
         x = self.dropout(x)
-        x = self.c_proj(x)
-        return x
+        return self.c_proj(x)
 
 
 class Block(nn.Module):
-    """Transformer block: attention + FFN with residual + RMSNorm."""
+    """Pre-norm Transformer block."""
 
     def __init__(self, config: ModelConfig):
         super().__init__()
@@ -136,71 +149,82 @@ class Block(nn.Module):
         self.ffn_norm = RMSNorm(config.d_model)
         self.ffn = FeedForward(config)
 
-    def forward(self, x: torch.Tensor, use_checkpoint: bool = False) -> torch.Tensor:
-        x = x + self.attn(self.attn_norm(x), use_checkpoint)
-        x = x + self.ffn(self.ffn_norm(x))
-        return x
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.attn_norm(x))
+        return x + self.ffn(self.ffn_norm(x))
 
-
-# ---------------------------------------------------------------------------
-# Model
-# ---------------------------------------------------------------------------
 
 class Transformer(nn.Module):
-    """Decoder-only Transformer for text-to-text."""
+    """Decoder-only Transformer for causal language modeling."""
 
     def __init__(self, config: ModelConfig):
         super().__init__()
+        if config.max_seq_len <= 0:
+            raise ValueError("max_seq_len must be positive")
         self.config = config
 
-        # Token & position embeddings
         self.wte = nn.Embedding(config.vocab_size, config.d_model)
-        # No positional embedding if using RoPE
-
-        # Transformer blocks
+        self.wpe = (
+            None
+            if config.rope
+            else nn.Embedding(config.max_seq_len, config.d_model)
+        )
         self.blocks = nn.ModuleList([Block(config) for _ in range(config.n_layers)])
-
-        # Final norm + head
         self.ln_f = RMSNorm(config.d_model)
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
 
-        # Tie weights
-        self.wte.weight = self.lm_head.weight
-
-        # Init weights
         self.apply(self._init_weights)
-
-    def _init_weights(self, module: nn.Module):
-        if isinstance(module, (nn.Linear, nn.Embedding)):
-            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
-            if hasattr(module, "bias") and module.bias is not None:
-                nn.init.zeros_(module.bias)
-        elif isinstance(module, nn.LayerNorm) or isinstance(module, RMSNorm):
-            nn.init.ones_(module.weight)
-            if hasattr(module, "bias") and module.bias is not None:
-                nn.init.zeros_(module.bias)
-
-    def forward(self, input_ids: torch.Tensor, use_checkpoint: bool = False) -> torch.Tensor:
-        """
-        input_ids: (batch, seq_len) — token IDs
-        Returns: (batch, seq_len, vocab_size) — logits
-        """
-        B, T = input_ids.shape
-
-        # Token embeddings
-        x = self.wte(input_ids)  # (B, T, d_model)
-
-        # Transformer blocks
+        residual_std = 0.02 / math.sqrt(2 * config.n_layers)
         for block in self.blocks:
-            x = block(x, use_checkpoint=use_checkpoint)
+            nn.init.normal_(block.attn.o_proj.weight, mean=0.0, std=residual_std)
+            nn.init.normal_(block.ffn.c_proj.weight, mean=0.0, std=residual_std)
 
-        # Final norm + logits
-        x = self.ln_f(x)
-        logits = self.lm_head(x)
-        return logits
+        # Tie only after initialization so the shared tensor is not initialized twice.
+        self.lm_head.weight = self.wte.weight
+
+    @staticmethod
+    def _init_weights(module: nn.Module) -> None:
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+        elif isinstance(module, RMSNorm):
+            nn.init.ones_(module.weight)
+
+    def forward(
+        self, input_ids: torch.Tensor, use_checkpoint: bool = False
+    ) -> torch.Tensor:
+        """Return logits shaped (batch, seq_len, vocab_size)."""
+        _, seq_len = input_ids.shape
+        if seq_len > self.config.max_seq_len:
+            raise ValueError(
+                f"Sequence length {seq_len} exceeds max_seq_len "
+                f"{self.config.max_seq_len}"
+            )
+
+        x = self.wte(input_ids)
+        if self.wpe is not None:
+            positions = torch.arange(seq_len, device=input_ids.device)
+            x = x + self.wpe(positions)[None, :, :]
+
+        for block in self.blocks:
+            if use_checkpoint and self.training:
+                if x.device.type == "privateuseone" and self.config.dropout > 0:
+                    raise RuntimeError(
+                        "DirectML activation checkpointing requires dropout=0 "
+                        "because its RNG state cannot be restored by PyTorch"
+                    )
+                x = checkpoint(
+                    block,
+                    x,
+                    use_reentrant=False,
+                    preserve_rng_state=x.device.type != "privateuseone",
+                )
+            else:
+                x = block(x)
+
+        return self.lm_head(self.ln_f(x))
 
     def count_parameters(self) -> int:
-        return sum(p.numel() for p in self.parameters())
+        return sum(parameter.numel() for parameter in self.parameters())
 
     @classmethod
     def from_config(cls, config: ModelConfig) -> "Transformer":
