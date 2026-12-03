@@ -79,8 +79,8 @@ def tokenize_file(input_path: str, output_dir: str, prefix: str = "train"):
     train_tokens = tokens[:split]
     val_tokens = tokens[split:]
 
-    save_binary_dataset(train_tokens, os.path.join(output_dir, f"{prefix}_train.bin"))
-    save_binary_dataset(val_tokens, os.path.join(output_dir, f"{prefix}_val.bin"))
+    save_binary_dataset(train_tokens, os.path.join(output_dir, "train.bin"))
+    save_binary_dataset(val_tokens, os.path.join(output_dir, "val.bin"))
 
     print(f"  Train: {len(train_tokens):,} tokens")
     print(f"  Val:   {len(val_tokens):,} tokens")
@@ -102,7 +102,7 @@ def main():
     # Check if it's a file path
     if os.path.isfile(args.dataset):
         print(f"\nUsing local file: {args.dataset}")
-        tokenize_file(args.dataset, args.output, prefix="custom")
+        tokenize_file(args.dataset, args.output)
         return
 
     # Check if it's a known dataset
@@ -120,7 +120,7 @@ def main():
     raw_text_path = download_from_hf(ds["hf_repo"], ds["hf_config"], args.output)
 
     # Tokenize
-    tokenize_file(raw_text_path, args.output, prefix=ds["name"])
+    tokenize_file(raw_text_path, args.output, prefix="train")
     print(f"\n✓ Done. Data saved to: {args.output}/")
 
 

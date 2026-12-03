@@ -39,8 +39,8 @@ class TrainConfig:
     max_grad_norm: float = 1.0      # Clip gradient norm
     logging_steps: int = 50         # Логирование каждые N шагов
     save_steps: int = 500           # Сохранять чекпоинт каждые N шагов
-    device: str = "cuda"            # device (cuda = ROCm)
-    precision: str = "fp16"         # fp16 / bf16 / fp32
+    device: str = "cuda"            # device (cuda = CUDA)
+    precision: str = "bf16"         # bf16 / fp16 / fp32 (bf16 рекомендуется для Ada)
     seed: int = 42                  # Random seed
 
 

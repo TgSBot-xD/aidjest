@@ -1,6 +1,6 @@
 # aidjest
 
-Обучение Decoder-only Transformer модели (~114M параметров) с нуля на AMD GPU (ROCm).
+Обучение Decoder-only Transformer модели (~114M параметров) с нуля на NVIDIA GPU (CUDA).
 
 ## Архитектура
 
@@ -40,10 +40,10 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-ROCm-версия PyTorch (для AMD GPU):
+CUDA-версия PyTorch (рекомендуется для NVIDIA GPU):
 
 ```bash
-pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm6.2
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
 ```
 
 ## Подготовка данных
@@ -92,8 +92,8 @@ python train.py --batch_size 16 --seq_len 512 --epochs 3 --lr 1e-3
 | `lr` | 0.003 | Начальная learning rate |
 | `warmup_ratio` | 0.1 | Пропорция linear warmup |
 | `weight_decay` | 0.1 | Weight decay (AdamW) |
-| `precision` | fp16 | fp16 / bf16 / fp32 |
-| `device` | cuda | cuda (ROCm) / cpu |
+| `precision` | bf16 | bf16 / fp16 / fp32 |
+| `device` | cuda | cuda (CUDA) / cpu |
 
 Во время обучения:
 - Логирование каждые 50 шагов (loss, LR, tokens/sec)
@@ -141,12 +141,13 @@ total:       25,731,584 + 28×3,147,776 = 113,869,312 (~114M)
 
 ## Системные требования
 
-- **GPU:** AMD RX 6750 XT (12 GB VRAM) через ROCm
+- **GPU:** NVIDIA L40S (12 GB VRAM) или совместимая с CUDA 7.5+
 - **RAM:** 32 GB
 - **Python:** 3.10+
-- **PyTorch:** 2.4+ (ROCm)
+- **PyTorch:** 2.4+ (CUDA 12.6)
+- **BF16:** рекомендуется (нативная поддержка на Ada Lovelace / Hopper)
 
-CPU-режим доступен автоматически при отсутствии CUDA/ROCm.
+CPU-режим доступен автоматически при отсутствии CUDA.
 
 ## Формат чекпоинтов
 

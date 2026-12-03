@@ -1,8 +1,6 @@
 # Core
 torch>=2.4.0
 torchvision>=0.19.0
-# DirectML (AMD GPU on Windows)
-# pip install torch-directml
 
 # Data & tokenization
 datasets>=2.14.0
@@ -14,7 +12,7 @@ accelerate>=0.34.0
 
 # Utilities
 tqdm>=4.66.0
-fire>=0.6.0  # CLI argument parsing
+fire>=0.6.0
 numpy>=1.26.0
 
 # Optional: wandb for logging

@@ -5,6 +5,7 @@ import struct
 
 import numpy as np
 import tiktoken
+
 from config import DataConfig
 
 

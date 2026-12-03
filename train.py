@@ -44,8 +44,20 @@ def train_step(
     targets = batch[:, 1:].contiguous().to(config.train.device)
 
     # Forward
-    use_amp = torch.cuda.is_available() and config.train.precision == "fp16"
-    with torch.autocast("cuda", dtype=torch.float16) if use_amp else _dummy_context():
+    prec = config.train.precision
+    if prec == "bf16" and torch.cuda.is_bf16_supported():
+        amp_dtype = torch.bfloat16
+    elif prec == "fp16" and torch.cuda.is_fp16_supported():
+        amp_dtype = torch.float16
+    else:
+        amp_dtype = None
+
+    if amp_dtype is not None:
+        autocast_ctx = torch.autocast("cuda", dtype=amp_dtype)
+    else:
+        autocast_ctx = _dummy_context()
+
+    with autocast_ctx:
         logits = model(input_ids, use_checkpoint=True)
         loss = F.cross_entropy(
             logits.reshape(-1, config.model.vocab_size),
@@ -74,7 +86,18 @@ def evaluate(model, val_loader, config: Config):
     total_loss = 0.0
     steps = 0
 
-    use_amp = torch.cuda.is_available() and config.train.precision == "fp16"
+    prec = config.train.precision
+    if prec == "bf16" and torch.cuda.is_bf16_supported():
+        amp_dtype = torch.bfloat16
+    elif prec == "fp16" and torch.cuda.is_fp16_supported():
+        amp_dtype = torch.float16
+    else:
+        amp_dtype = None
+
+    if amp_dtype is not None:
+        autocast_ctx = torch.autocast("cuda", dtype=amp_dtype)
+    else:
+        autocast_ctx = _dummy_context()
 
     with torch.no_grad():
         for batch in val_loader:
@@ -82,11 +105,7 @@ def evaluate(model, val_loader, config: Config):
             input_ids = batch[:, :-1].contiguous().to(config.train.device)
             targets = batch[:, 1:].contiguous().to(config.train.device)
 
-            with (
-                torch.autocast("cuda", dtype=torch.float16)
-                if use_amp
-                else _dummy_context()
-            ):
+            with autocast_ctx:
                 logits = model(input_ids)
                 loss = F.cross_entropy(
                     logits.reshape(-1, config.model.vocab_size),
@@ -143,7 +162,7 @@ def main(cfg: Config = None, **kwargs):
     torch.cuda.manual_seed(cfg.train.seed)
 
     device = cfg.train.device
-    # Auto-detect device if CUDA/ROCm unavailable
+    # Auto-detect device if CUDA unavailable
     if device == "cuda" and not torch.cuda.is_available():
         device = "cpu"
         cfg.train.device = device
