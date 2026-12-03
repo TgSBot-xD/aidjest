@@ -180,7 +180,22 @@ class Transformer(nn.Module):
             nn.init.normal_(block.ffn.c_proj.weight, mean=0.0, std=residual_std)
 
         # Tie only after initialization so the shared tensor is not initialized twice.
+        self.tie_weights()
+
+    def tie_weights(self) -> None:
+        """Share token embedding and output projection parameters."""
         self.lm_head.weight = self.wte.weight
+
+    def _apply(self, fn, recurse: bool = True):
+        """Preserve weight tying when a backend replaces Parameter objects.
+
+        DirectML creates new Parameter objects while moving a module to
+        ``privateuseone``. Without re-tying, ``wte`` and ``lm_head`` become two
+        independent 50,257 x 512 matrices and consume extra VRAM.
+        """
+        module = super()._apply(fn, recurse=recurse)
+        self.tie_weights()
+        return module
 
     @staticmethod
     def _init_weights(module: nn.Module) -> None:

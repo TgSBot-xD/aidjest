@@ -20,6 +20,17 @@ def tiny_config(rope: bool) -> ModelConfig:
 
 
 class ModelTests(unittest.TestCase):
+    def test_weight_tying_survives_parameter_replacement(self):
+        model = Transformer(tiny_config(rope=True))
+        expected_parameters = model.count_parameters()
+
+        # Moving CPU tensors to meta forces Parameter replacement, reproducing
+        # the alias-breaking behavior seen with DirectML without requiring it.
+        model.to("meta")
+
+        self.assertIs(model.lm_head.weight, model.wte.weight)
+        self.assertEqual(model.count_parameters(), expected_parameters)
+
     def test_forward_and_backward_with_rope_and_checkpoint(self):
         model = Transformer(tiny_config(rope=True)).train()
         input_ids = torch.randint(0, 32, (2, 8))
