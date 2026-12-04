@@ -67,6 +67,66 @@ def get_lr_scheduler(optimizer, total_steps: int, warmup_ratio: float):
     return LambdaLR(optimizer, lr_lambda)
 
 
+def _planned_training_steps(
+    steps_per_epoch: int, epochs: int, max_steps: int
+) -> tuple[int, int]:
+    """Return available steps and steps planned for this invocation."""
+    available_steps = steps_per_epoch * epochs
+    planned_steps = (
+        min(available_steps, max_steps) if max_steps > 0 else available_steps
+    )
+    return available_steps, planned_steps
+
+
+def _load_resume_checkpoint(path: str) -> dict:
+    """Load a trusted project checkpoint and validate required fields."""
+    checkpoint_path = Path(path).expanduser()
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(f"Resume checkpoint not found: {checkpoint_path}")
+    checkpoint = torch.load(
+        checkpoint_path,
+        map_location="cpu",
+        weights_only=False,
+    )
+    if not isinstance(checkpoint, dict):
+        raise ValueError("Resume checkpoint must contain a dictionary")
+    missing = {"step", "model_state"} - checkpoint.keys()
+    if missing:
+        raise ValueError(
+            "Resume checkpoint is missing required fields: "
+            + ", ".join(sorted(missing))
+        )
+    if not isinstance(checkpoint["step"], int) or checkpoint["step"] < 0:
+        raise ValueError("Resume checkpoint step must be a non-negative integer")
+    return checkpoint
+
+
+def _publish_checkpoint_alias(
+    checkpoint_path: str | Path,
+    alias_path: str | Path,
+    *,
+    symbolic: bool,
+) -> None:
+    """Atomically publish a symlink or hard-link/copy checkpoint alias."""
+    checkpoint_path = Path(checkpoint_path).resolve(strict=True)
+    alias_path = Path(alias_path)
+    temporary_alias = Path(f"{alias_path}.tmp")
+    temporary_alias.unlink(missing_ok=True)
+
+    try:
+        if symbolic:
+            temporary_alias.symlink_to(os.path.relpath(checkpoint_path, alias_path.parent))
+        else:
+            try:
+                os.link(checkpoint_path, temporary_alias)
+            except OSError:
+                shutil.copy2(checkpoint_path, temporary_alias)
+        os.replace(temporary_alias, alias_path)
+    except BaseException:
+        temporary_alias.unlink(missing_ok=True)
+        raise
+
+
 def train_step(
     model,
     batch,
@@ -180,6 +240,8 @@ def _remove_temporary_checkpoints(output_dir: str) -> None:
     """Remove files left by an interrupted atomic checkpoint write."""
     for temporary in Path(output_dir).glob("step_*.pt.tmp"):
         temporary.unlink(missing_ok=True)
+    for alias_name in ("latest.pt.tmp", "best.pt.tmp"):
+        (Path(output_dir) / alias_name).unlink(missing_ok=True)
 
 
 def _prune_checkpoints(
@@ -231,7 +293,14 @@ def _prepare_checkpoint_directory(output_dir: str, keep_checkpoints: int) -> Non
     _prune_checkpoints(output_dir, keep_checkpoints, protected=protected)
 
 
-def save_checkpoint(model, optimizer, step: int, loss: float, config: Config) -> str:
+def save_checkpoint(
+    model,
+    optimizer,
+    step: int,
+    loss: float,
+    config: Config,
+    training_state: dict | None = None,
+) -> str:
     """Atomically save a checkpoint while retaining the last known-good file."""
     os.makedirs(config.train.output_dir, exist_ok=True)
     _remove_temporary_checkpoints(config.train.output_dir)
@@ -262,6 +331,8 @@ def save_checkpoint(model, optimizer, step: int, loss: float, config: Config) ->
         "optimizer_state": optimizer.state_dict(),
         "config": config,
     }
+    if training_state is not None:
+        checkpoint["training_state"] = training_state
     try:
         torch.save(checkpoint, temporary_path)
         os.replace(temporary_path, path)
@@ -270,11 +341,7 @@ def save_checkpoint(model, optimizer, step: int, loss: float, config: Config) ->
         raise
 
     latest = os.path.join(config.train.output_dir, "latest.pt")
-    temporary_link = f"{latest}.tmp"
-    if os.path.lexists(temporary_link):
-        os.remove(temporary_link)
-    os.symlink(os.path.basename(path), temporary_link)
-    os.replace(temporary_link, latest)
+    _publish_checkpoint_alias(path, latest, symbolic=True)
 
     _prune_checkpoints(config.train.output_dir, config.train.keep_checkpoints)
     return path
@@ -285,6 +352,10 @@ def _validate_config(cfg: Config) -> None:
         raise ValueError("batch_size must be positive")
     if cfg.train.epochs <= 0:
         raise ValueError("epochs must be positive")
+    if cfg.train.max_steps < 0:
+        raise ValueError("max_steps cannot be negative")
+    if cfg.train.max_time_hours < 0:
+        raise ValueError("max_time_hours cannot be negative")
     if cfg.train.seq_len <= 0:
         raise ValueError("seq_len must be positive")
     if cfg.train.seq_len > cfg.model.max_seq_len:
@@ -295,6 +366,14 @@ def _validate_config(cfg: Config) -> None:
         raise ValueError("validation_batches cannot be negative")
     if cfg.train.keep_checkpoints < 1:
         raise ValueError("keep_checkpoints must be at least 1")
+    if cfg.train.early_stopping_patience < 0:
+        raise ValueError("early_stopping_patience cannot be negative")
+    if cfg.train.early_stopping_min_delta < 0:
+        raise ValueError("early_stopping_min_delta cannot be negative")
+    if cfg.train.lr <= 0:
+        raise ValueError("lr must be positive")
+    if not 0.0 <= cfg.model.dropout < 1.0:
+        raise ValueError("dropout must satisfy 0 <= dropout < 1")
 
 
 def main(cfg: Config = None, **kwargs):
@@ -303,6 +382,21 @@ def main(cfg: Config = None, **kwargs):
         cfg = Config()
     _apply_overrides(cfg, kwargs)
     _validate_config(cfg)
+
+    resume_checkpoint = None
+    resume_path = None
+    resume_step = 0
+    if cfg.train.resume_from:
+        resume_path = Path(cfg.train.resume_from).expanduser().resolve(strict=True)
+        resume_checkpoint = _load_resume_checkpoint(str(resume_path))
+        resume_step = int(resume_checkpoint["step"])
+        saved_config = resume_checkpoint.get("config")
+        if isinstance(saved_config, Config) and saved_config.model != cfg.model:
+            raise ValueError(
+                "Resume checkpoint architecture does not match the current "
+                "model configuration"
+            )
+
     _prepare_checkpoint_directory(
         cfg.train.output_dir,
         cfg.train.keep_checkpoints,
@@ -358,6 +452,12 @@ def main(cfg: Config = None, **kwargs):
         raise RuntimeError(
             f"Parameter count mismatch: config={cfg.n_params}, model={n_trainable}"
         )
+    if resume_checkpoint is not None:
+        model.load_state_dict(resume_checkpoint["model_state"], strict=True)
+        print(
+            f"  Resumed model weights from step "
+            f"{resume_step:,}: {resume_path}"
+        )
     if device.type == "cuda":
         vram = torch.cuda.get_device_properties(device).total_memory / 1024**3
         print(f"  GPU VRAM: {vram:.1f} GB")
@@ -372,30 +472,85 @@ def main(cfg: Config = None, **kwargs):
         weight_decay=cfg.train.weight_decay,
         betas=(0.9, 0.95),
     )
+    if resume_checkpoint is not None and "optimizer_state" in resume_checkpoint:
+        optimizer.load_state_dict(resume_checkpoint["optimizer_state"])
+        # A resumed invocation is a new continuation phase with its own
+        # warmup/cosine schedule. Preserve Adam moments, but reset its LR.
+        for parameter_group in optimizer.param_groups:
+            parameter_group["lr"] = cfg.train.lr
+            parameter_group["initial_lr"] = cfg.train.lr
+            parameter_group["weight_decay"] = cfg.train.weight_decay
+        print("  Resumed optimizer moments; starting a new LR schedule")
+    elif resume_checkpoint is not None:
+        print("  Warning: checkpoint has no optimizer_state; using a fresh optimizer")
     optimizer.zero_grad(set_to_none=True)
-    total_steps = len(train_loader) * cfg.train.epochs
+    available_steps, total_steps = _planned_training_steps(
+        len(train_loader),
+        cfg.train.epochs,
+        cfg.train.max_steps,
+    )
     scheduler = get_lr_scheduler(optimizer, total_steps, cfg.train.warmup_ratio)
     scaler = (
         torch.amp.GradScaler("cuda", enabled=True)
         if device.type == "cuda" and amp_dtype == torch.float16
         else None
     )
+    # Model and optimizer now own the restored values. Release the large CPU
+    # checkpoint dictionary before DataLoader workers and training begin.
+    resume_checkpoint = None
 
     print("\n[4/4] Training...")
     print(
-        f"  Steps: {len(train_loader)} per epoch × {cfg.train.epochs} epochs "
-        f"= {total_steps} total"
+        f"  Steps available: {len(train_loader)} per epoch × "
+        f"{cfg.train.epochs} epochs = {available_steps}"
     )
+    print(f"  Steps planned this run: {total_steps}")
+    if cfg.train.max_time_hours > 0:
+        print(f"  Time limit: {cfg.train.max_time_hours:.2f} hours")
     print(f"  Warmup: {cfg.train.warmup_ratio:.1%}")
     print(f"  Periodic validation batches: {cfg.train.validation_batches or 'all'}")
     print(f"  Checkpoints retained: {cfg.train.keep_checkpoints}")
+    if cfg.train.early_stopping_patience > 0:
+        print(
+            "  Early stopping: "
+            f"{cfg.train.early_stopping_patience} validations without "
+            f"an improvement of {cfg.train.early_stopping_min_delta:g}"
+        )
     print("-" * 60)
 
+    global_step = resume_step
+    best_val_loss = math.inf
+    best_path = Path(cfg.train.output_dir) / "best.pt"
+    if resume_path is not None:
+        baseline_loss = evaluate(
+            model,
+            val_loader,
+            cfg,
+            device,
+            amp_dtype,
+            max_batches=cfg.train.validation_batches,
+        )
+        if not math.isfinite(baseline_loss):
+            raise RuntimeError("Resume baseline validation loss is not finite")
+        best_val_loss = baseline_loss
+        _publish_checkpoint_alias(resume_path, best_path, symbolic=False)
+        print(
+            f"  Resume baseline val loss "
+            f"({cfg.train.validation_batches or 'all'} batches): "
+            f"{baseline_loss:.4f}"
+        )
+        print(f"  Initial best checkpoint: {best_path}")
+
     model.train()
-    global_step = 0
+    run_step = 0
     processed_tokens = 0
+    validations_without_improvement = 0
+    last_checkpoint_step = -1
+    last_checkpoint_loss: float | None = None
+    stop_reason = "completed all planned steps"
     start_time = time.time()
 
+    stop_training = False
     for epoch in range(cfg.train.epochs):
         epoch_loss_sum = 0.0
         epoch_tokens = 0
@@ -418,12 +573,14 @@ def main(cfg: Config = None, **kwargs):
                 continue
             scheduler.step()
             global_step += 1
+            run_step += 1
 
-            if global_step % cfg.train.logging_steps == 0:
+            if run_step % cfg.train.logging_steps == 0:
                 elapsed = time.time() - start_time
                 lr = optimizer.param_groups[0]["lr"]
                 message = (
-                    f"  Step {global_step:6d} | Loss: {loss:.4f} | "
+                    f"  Step {global_step:6d} (+{run_step:6d}) | "
+                    f"Loss: {loss:.4f} | "
                     f"LR: {float(lr):.2e} | tok/s: {processed_tokens / elapsed:.0f} | "
                     f"Time: {elapsed / 60:.1f}m"
                 )
@@ -432,7 +589,7 @@ def main(cfg: Config = None, **kwargs):
                     message += f" | VRAM peak: {peak:.2f} GiB"
                 print(message)
 
-            if global_step % cfg.train.save_steps == 0:
+            if run_step % cfg.train.save_steps == 0:
                 val_loss = evaluate(
                     model,
                     val_loader,
@@ -441,28 +598,129 @@ def main(cfg: Config = None, **kwargs):
                     amp_dtype,
                     max_batches=cfg.train.validation_batches,
                 )
+                if not math.isfinite(val_loss):
+                    raise RuntimeError("Validation loss is not finite")
                 print(f"  ✓ Val loss ({cfg.train.validation_batches or 'all'} batches): {val_loss:.4f}")
+                improved = (
+                    val_loss
+                    < best_val_loss - cfg.train.early_stopping_min_delta
+                )
+                next_best_loss = val_loss if improved else best_val_loss
                 checkpoint_path = save_checkpoint(
-                    model, optimizer, global_step, val_loss, cfg
+                    model,
+                    optimizer,
+                    global_step,
+                    val_loss,
+                    cfg,
+                    training_state={
+                        "run_step": run_step,
+                        "best_val_loss": next_best_loss,
+                    },
                 )
                 print(f"  ✓ Saved: {checkpoint_path}")
+                last_checkpoint_step = global_step
+                last_checkpoint_loss = val_loss
+
+                if improved:
+                    best_val_loss = val_loss
+                    validations_without_improvement = 0
+                    _publish_checkpoint_alias(
+                        checkpoint_path,
+                        best_path,
+                        symbolic=False,
+                    )
+                    print(f"  ✓ New best checkpoint: {best_path}")
+                else:
+                    validations_without_improvement += 1
+                    print(
+                        "  No validation improvement "
+                        f"({validations_without_improvement}/"
+                        f"{cfg.train.early_stopping_patience or 'disabled'})"
+                    )
+
+                if (
+                    cfg.train.early_stopping_patience > 0
+                    and validations_without_improvement
+                    >= cfg.train.early_stopping_patience
+                ):
+                    stop_reason = "early stopping"
+                    stop_training = True
+
+            if not stop_training and run_step >= total_steps:
+                stop_reason = "completed all planned steps"
+                stop_training = True
+            if (
+                not stop_training
+                and cfg.train.max_time_hours > 0
+                and time.time() - start_time
+                >= cfg.train.max_time_hours * 3600
+            ):
+                stop_reason = "time limit reached"
+                stop_training = True
+
+            if stop_training:
+                break
 
         avg_loss = epoch_loss_sum / max(epoch_tokens, 1)
         print(
-            f"\n  Epoch {epoch + 1}/{cfg.train.epochs} done. "
+            f"\n  Epoch segment {epoch + 1}/{cfg.train.epochs} done. "
             f"Avg loss: {avg_loss:.4f}\n"
         )
+        if stop_training:
+            break
 
-    final_loss = evaluate(
-        model,
-        val_loader,
-        cfg,
-        device,
-        amp_dtype,
-        max_batches=None,
+    bounded_run = (
+        cfg.train.resume_from
+        or cfg.train.max_steps > 0
+        or cfg.train.max_time_hours > 0
+        or cfg.train.early_stopping_patience > 0
     )
-    save_checkpoint(model, optimizer, global_step, final_loss, cfg)
-    print(f"\n✓ Training complete. Final full val loss: {final_loss:.4f}")
+    final_batches = cfg.train.validation_batches if bounded_run else None
+    if global_step == last_checkpoint_step and last_checkpoint_loss is not None:
+        final_loss = last_checkpoint_loss
+    else:
+        final_loss = evaluate(
+            model,
+            val_loader,
+            cfg,
+            device,
+            amp_dtype,
+            max_batches=final_batches,
+        )
+        if not math.isfinite(final_loss):
+            raise RuntimeError("Final validation loss is not finite")
+        improved = (
+            final_loss < best_val_loss - cfg.train.early_stopping_min_delta
+        )
+        next_best_loss = final_loss if improved else best_val_loss
+        final_checkpoint = save_checkpoint(
+            model,
+            optimizer,
+            global_step,
+            final_loss,
+            cfg,
+            training_state={
+                "run_step": run_step,
+                "best_val_loss": next_best_loss,
+            },
+        )
+        if improved:
+            best_val_loss = final_loss
+            _publish_checkpoint_alias(
+                final_checkpoint,
+                best_path,
+                symbolic=False,
+            )
+
+    validation_scope = (
+        f"{final_batches} batches" if final_batches else "full validation set"
+    )
+    print(f"\n✓ Training stopped: {stop_reason}")
+    print(f"  Added optimizer steps: {run_step:,}")
+    print(f"  Final global step: {global_step:,}")
+    print(f"  Final val loss ({validation_scope}): {final_loss:.4f}")
+    print(f"  Best val loss: {best_val_loss:.4f}")
+    print(f"  Best checkpoint: {best_path}")
     print(f"  Checkpoints: {cfg.train.output_dir}/")
 
 

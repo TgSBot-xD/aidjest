@@ -32,9 +32,12 @@ class TrainConfig:
     """Настройки обучения."""
 
     output_dir: str = "checkpoints"
+    resume_from: str = ""
     batch_size: int = 8
     seq_len: int = 512
     epochs: int = 3
+    max_steps: int = 0
+    max_time_hours: float = 0.0
     lr: float = 3e-4
     warmup_ratio: float = 0.1
     weight_decay: float = 0.1
@@ -43,6 +46,8 @@ class TrainConfig:
     save_steps: int = 500
     validation_batches: int = 50
     keep_checkpoints: int = 2
+    early_stopping_patience: int = 0
+    early_stopping_min_delta: float = 0.0
     device: str = "cuda"
     precision: str = "bf16"
     seed: int = 42

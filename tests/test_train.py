@@ -5,7 +5,13 @@ from types import SimpleNamespace
 from unittest import mock
 
 from config import Config
-from train import _prune_checkpoints, save_checkpoint
+from train import (
+    _load_resume_checkpoint,
+    _planned_training_steps,
+    _prune_checkpoints,
+    _publish_checkpoint_alias,
+    save_checkpoint,
+)
 
 
 class FakeStateful:
@@ -14,6 +20,34 @@ class FakeStateful:
 
 
 class CheckpointTests(unittest.TestCase):
+    def test_planned_steps_are_capped_per_invocation(self):
+        self.assertEqual(_planned_training_steps(100, 3, 0), (300, 300))
+        self.assertEqual(_planned_training_steps(100, 3, 250), (300, 250))
+        self.assertEqual(_planned_training_steps(100, 3, 500), (300, 300))
+
+    def test_resume_checkpoint_requires_step_and_model_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "checkpoint.pt"
+            path.write_bytes(b"placeholder")
+            with mock.patch(
+                "train.torch.load",
+                return_value={"optimizer_state": {}},
+            ):
+                with self.assertRaisesRegex(ValueError, "model_state, step"):
+                    _load_resume_checkpoint(str(path))
+
+    def test_best_hard_link_survives_step_checkpoint_pruning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "step_000001_loss_1.0000.pt"
+            checkpoint.write_bytes(b"best-checkpoint")
+            best = Path(directory) / "best.pt"
+
+            _publish_checkpoint_alias(checkpoint, best, symbolic=False)
+            checkpoint.unlink()
+
+            self.assertTrue(best.is_file())
+            self.assertEqual(best.read_bytes(), b"best-checkpoint")
+
     def test_only_latest_checkpoints_are_retained(self):
         with tempfile.TemporaryDirectory() as directory:
             for step in (1, 2, 3):
