@@ -22,6 +22,13 @@ class ConfigTests(unittest.TestCase):
             config.model.max_seq_len * config.model.d_model,
         )
 
+    def test_scaled_parameter_count_matches_architecture(self):
+        config = Config()
+        config.model.d_model = 768
+        config.model.n_heads = 12
+        config.model.n_layers = 24
+        self.assertEqual(config.n_params, 208_504_320)
+
 
 if __name__ == "__main__":
     unittest.main()
