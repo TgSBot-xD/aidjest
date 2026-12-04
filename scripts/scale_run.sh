@@ -136,10 +136,12 @@ if (( BATCH_SIZE == 0 )); then
   exit 1
 fi
 
-# Keep the token budget and checkpoint cadence stable if the probe selects batch 4.
-MAX_STEPS=$((170000 * 8 / BATCH_SIZE))
+# The measured 208M throughput is far below the earlier 114M run. Plan a
+# schedule that can substantially decay within the rented time window while
+# preserving the same token budget if the probe selects batch 4.
+MAX_STEPS=$((55000 * 8 / BATCH_SIZE))
 LOGGING_STEPS=$((100 * 8 / BATCH_SIZE))
-SAVE_STEPS=$((10000 * 8 / BATCH_SIZE))
+SAVE_STEPS=$((5000 * 8 / BATCH_SIZE))
 
 # Reserve 15 minutes for final validation, checkpoint serialization and generation.
 remaining_seconds=$((DEADLINE_EPOCH - $(date +%s) - 900))
