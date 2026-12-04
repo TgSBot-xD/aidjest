@@ -112,7 +112,7 @@ printf '\n=== TRANSFERRED DATASET ===\n'
 
 printf '\n=== VRAM PROBE ===\n'
 BATCH_SIZE=0
-for candidate in 8 4; do
+for candidate in 16 8 4; do
   if "${PYTHON}" -u scripts/probe_model_memory.py \
     --d_model 768 \
     --n_heads 12 \
