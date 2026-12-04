@@ -166,6 +166,23 @@ python generate.py \
 | `max_new_tokens` | 100 |
 | `temperature` | 0.8 |
 | `top_p` | 0.9 |
+| `device` | `auto` (`cuda` → `directml` → `cpu`) |
+
+На Windows с установленным `torch-directml` можно явно выбрать Radeon/DirectML:
+
+```powershell
+python generate.py `
+  --checkpoint checkpoints-208m/best-inference.pt `
+  --device directml `
+  --prompt "Once upon a time" `
+  --max_new_tokens 200 `
+  --temperature 0.8 `
+  --top_p 0.9
+```
+
+Transformer при этом исполняется на GPU. Nucleus sampling переносит только одну строку
+logits на CPU, чтобы не зависеть от поддержки `sort`, `cumsum` и `multinomial` в
+конкретной версии DirectML.
 
 Генерация останавливается при EOS. KV cache не реализован, поэтому каждый следующий
 токен пересчитывает текущий контекст — для демонстрационного проекта это допустимо.
