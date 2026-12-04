@@ -58,7 +58,7 @@ def _resolve_device(requested: str) -> torch.device:
     return torch.device(requested)
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def generate(model, tokenizer, prompt: str, config: GenerateConfig) -> str:
     """Сгенерировать текст, используя не более model.max_seq_len токенов контекста."""
     if config.max_new_tokens < 0:
@@ -149,6 +149,9 @@ def main(cfg: Config = None, **kwargs):
     # load_state_dict performs safe dtype conversion while copying into parameters.
     model.load_state_dict(checkpoint["model_state"], strict=True)
     model.to(device)
+    # torch-directml/PyTorch 2.4 may replace Parameters during .to(), breaking
+    # embedding/output weight sharing and duplicating the vocabulary matrix.
+    model.tie_weights()
     model.eval()
 
     tokenizer = load_tokenizer()
