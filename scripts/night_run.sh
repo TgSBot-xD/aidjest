@@ -86,6 +86,9 @@ printf 'Output directory: %s\n' "${OUTPUT_DIR}"
 df -h "${PROJECT_DIR}"
 nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version --format=csv,noheader
 
+printf '\n=== TESTS ===\n'
+"${PYTHON}" -m unittest discover -s tests -v
+
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export OMP_NUM_THREADS="4"
 
