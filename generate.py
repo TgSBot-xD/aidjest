@@ -18,6 +18,46 @@ def _apply_overrides(cfg: Config, overrides: dict) -> None:
             raise ValueError(f"Unknown configuration option: {key}")
 
 
+def _directml_device() -> torch.device:
+    """Return the DirectML device after registering its PyTorch backend."""
+    try:
+        import torch_directml
+    except (ImportError, OSError) as exc:
+        raise RuntimeError(
+            "DirectML is unavailable. Install a torch-directml version compatible "
+            "with the installed PyTorch build."
+        ) from exc
+    return torch_directml.device()
+
+
+def _resolve_device(requested: str) -> torch.device:
+    """Resolve auto/CUDA/DirectML/CPU without importing DirectML on Linux."""
+    requested = requested.strip().lower()
+    if not requested:
+        raise ValueError("device cannot be empty")
+
+    if requested == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        try:
+            return _directml_device()
+        except RuntimeError:
+            return torch.device("cpu")
+
+    if requested == "directml":
+        return _directml_device()
+
+    if requested.startswith("privateuseone"):
+        # Importing torch_directml registers operators for this private backend.
+        _directml_device()
+        return torch.device(requested)
+
+    if requested.startswith("cuda") and not torch.cuda.is_available():
+        print("  Warning: CUDA not available, using CPU")
+        return torch.device("cpu")
+    return torch.device(requested)
+
+
 @torch.inference_mode()
 def generate(model, tokenizer, prompt: str, config: GenerateConfig) -> str:
     """Сгенерировать текст, используя не более model.max_seq_len токенов контекста."""
@@ -41,7 +81,18 @@ def generate(model, tokenizer, prompt: str, config: GenerateConfig) -> str:
         model_input = input_ids[:, -model.config.max_seq_len :]
         logits = model(model_input)[:, -1, :] / config.temperature
 
-        sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+        # DirectML does not implement every sorting/sampling operator. Moving one
+        # vocabulary-sized row keeps the Transformer on the GPU while making
+        # nucleus sampling portable and deterministic with respect to the backend.
+        sampling_logits = (
+            logits.float().cpu()
+            if device.type == "privateuseone"
+            else logits
+        )
+
+        sorted_logits, sorted_indices = torch.sort(
+            sampling_logits, descending=True
+        )
         cumulative_probs = torch.cumsum(
             torch.softmax(sorted_logits, dim=-1), dim=-1
         )
@@ -77,12 +128,8 @@ def main(cfg: Config = None, **kwargs):
         cfg = Config()
     _apply_overrides(cfg, kwargs)
 
-    device_string = cfg.generate.device
-    if device_string.startswith("cuda") and not torch.cuda.is_available():
-        device_string = "cpu"
-        cfg.generate.device = device_string
-        print("  Warning: CUDA not available, using CPU")
-    device = torch.device(device_string)
+    device = _resolve_device(cfg.generate.device)
+    cfg.generate.device = str(device)
 
     print(f"Loading checkpoint: {cfg.generate.checkpoint}")
     checkpoint = torch.load(
@@ -112,6 +159,8 @@ def main(cfg: Config = None, **kwargs):
         )
 
     print(f"\nModel: {model.count_parameters():,} parameters")
+    backend = "directml" if device.type == "privateuseone" else device.type
+    print(f"Device: {device} ({backend})")
     print(f"Checkpoint: {cfg.generate.checkpoint}")
     print(f"Prompt: {cfg.generate.prompt}")
     print("-" * 60)
