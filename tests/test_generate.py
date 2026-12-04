@@ -1,11 +1,12 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
 
 from config import GenerateConfig
-from generate import generate
+from generate import _resolve_device, generate
 
 
 class FakeModel(nn.Module):
@@ -49,6 +50,22 @@ class GenerateTests(unittest.TestCase):
         model = FakeModel()
         with self.assertRaises(ValueError):
             generate(model, FakeTokenizer(), "x", GenerateConfig(temperature=0))
+
+    @patch("generate.torch.cuda.is_available", return_value=True)
+    def test_auto_device_prefers_cuda(self, _is_available):
+        self.assertEqual(_resolve_device("auto"), torch.device("cuda"))
+
+    @patch("generate._directml_device", return_value=torch.device("cpu"))
+    @patch("generate.torch.cuda.is_available", return_value=False)
+    def test_auto_device_uses_directml_after_cuda(
+        self, _is_available, directml_device
+    ):
+        self.assertEqual(_resolve_device("auto"), torch.device("cpu"))
+        directml_device.assert_called_once_with()
+
+    @patch("generate.torch.cuda.is_available", return_value=False)
+    def test_unavailable_cuda_falls_back_to_cpu(self, _is_available):
+        self.assertEqual(_resolve_device("cuda"), torch.device("cpu"))
 
 
 if __name__ == "__main__":
