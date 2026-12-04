@@ -95,15 +95,15 @@ export OMP_NUM_THREADS="4"
 "${PYTHON}" -u train.py \
   --resume_from "${RESUME_PATH}" \
   --output_dir "${OUTPUT_DIR}" \
-  --batch_size 8 \
+  --batch_size 16 \
   --seq_len 512 \
-  --epochs 10 \
-  --max_steps 240000 \
+  --epochs 17 \
+  --max_steps 210000 \
   --max_time_hours 9.5 \
   --lr 1e-4 \
   --warmup_ratio 0.02 \
   --logging_steps 100 \
-  --save_steps 10000 \
+  --save_steps 5000 \
   --validation_batches 100 \
   --keep_checkpoints 2 \
   --early_stopping_patience 4 \

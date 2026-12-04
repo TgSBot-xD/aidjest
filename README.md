@@ -192,10 +192,12 @@ Checkpoint содержит:
 python train.py \
   --resume_from checkpoints/latest.pt \
   --output_dir checkpoints-continued \
-  --epochs 10 \
-  --max_steps 240000 \
+  --batch_size 16 \
+  --epochs 17 \
+  --max_steps 210000 \
   --max_time_hours 9.5 \
-  --lr 1e-4
+  --lr 1e-4 \
+  --save_steps 5000
 ```
 
 Загружаются веса модели и состояния AdamW. Значение `step` продолжается с сохранённого
@@ -210,9 +212,10 @@ nohup bash scripts/night_run.sh >/dev/null 2>&1 &
 cat night-training.status
 ```
 
-Скрипт продолжает `checkpoints/latest.pt` не более 9,5 часа, пишет лог в
-`night-training.log`, хранит результаты отдельно в `checkpoints-night/` и применяет
-раннюю остановку. Исходные checkpoints не изменяются.
+Скрипт продолжает `checkpoints/latest.pt` не более 9,5 часа с проверенным на
+L40S-12Q `batch_size=16`, пишет лог в `night-training.log`, хранит результаты
+отдельно в `checkpoints-night/` и применяет раннюю остановку. Исходные checkpoints
+не изменяются.
 
 ## Тесты
 
