@@ -326,7 +326,16 @@ def main() -> None:
                 existing.get("train_tokens") == train_count
                 and existing.get("val_tokens") == val_count
             )
-            if counts_match and existing.get("format_version") == 2:
+            if counts_match:
+                if existing.get("format_version") != 2:
+                    existing.update(
+                        {
+                            "format_version": 2,
+                            "train_sha256": sha256_file(train_path),
+                            "val_sha256": sha256_file(val_path),
+                        }
+                    )
+                    _write_json_atomic(manifest_path, existing)
                 validate_prepared_dataset(output_dir)
                 print(
                     f"Dataset already prepared: train={train_count:,}, "
