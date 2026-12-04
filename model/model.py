@@ -160,6 +160,15 @@ class Transformer(nn.Module):
             nn.init.normal_(block.ffn.c_proj.weight, mean=0.0, std=residual_std)
 
         # Tie only after initialization so the shared tensor is not initialized twice.
+        self.tie_weights()
+
+    def tie_weights(self) -> None:
+        """Share token embedding and output projection weights.
+
+        Some PrivateUse1 backends replace Parameter objects while moving a module
+        to the device, which can break sharing established in ``__init__``.
+        Call this again after such a transfer.
+        """
         self.lm_head.weight = self.wte.weight
 
     @staticmethod
