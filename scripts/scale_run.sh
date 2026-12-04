@@ -48,6 +48,11 @@ else
   exit 1
 fi
 
+# The L40S-12Q vGPU does not expose the CUDA virtual-memory operations required
+# by PyTorch expandable segments. Force the standard native allocator.
+unset PYTORCH_ALLOC_CONF
+unset PYTORCH_CUDA_ALLOC_CONF
+
 TOTAL_SECONDS="$("${PYTHON}" - "${RUN_HOURS}" <<'PY'
 import sys
 
@@ -100,7 +105,6 @@ nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version --format=csv
 printf '\n=== TESTS ===\n'
 "${PYTHON}" -m unittest discover -s tests -v
 
-export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export OMP_NUM_THREADS="4"
 
 printf '\n=== TRANSFERRED DATASET ===\n'
@@ -118,10 +122,17 @@ for candidate in 8 4; do
     --precision bf16; then
     BATCH_SIZE="${candidate}"
     break
+  else
+    probe_status=$?
+    if (( probe_status != 2 && probe_status != 3 )); then
+      printf 'ERROR: CUDA probe failed with a driver/runtime error (exit=%s).\n' \
+        "${probe_status}" >&2
+      exit "${probe_status}"
+    fi
   fi
 done
 if (( BATCH_SIZE == 0 )); then
-  printf 'ERROR: The 208M model did not fit even with batch_size=4.\n' >&2
+  printf 'ERROR: The 208M model did not fit within the safe VRAM limit.\n' >&2
   exit 1
 fi
 

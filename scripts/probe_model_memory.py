@@ -93,6 +93,20 @@ def main() -> int:
     except torch.OutOfMemoryError as exc:
         print(f"CUDA OOM for batch_size={args.batch_size}: {exc}", file=sys.stderr)
         return 2
+    except RuntimeError as exc:
+        message = str(exc)
+        print(
+            f"CUDA probe failed before a memory result for "
+            f"batch_size={args.batch_size}: {message}",
+            file=sys.stderr,
+        )
+        if "operation not supported" in message.lower():
+            print(
+                "The CUDA driver rejected an allocator operation. "
+                "Do not enable expandable_segments on this vGPU.",
+                file=sys.stderr,
+            )
+        return 4
 
 
 if __name__ == "__main__":

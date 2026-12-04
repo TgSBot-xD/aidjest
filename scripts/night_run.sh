@@ -46,6 +46,11 @@ else
   exit 1
 fi
 
+# The L40S-12Q vGPU does not expose the CUDA virtual-memory operations required
+# by PyTorch expandable segments. Force the standard native allocator.
+unset PYTORCH_ALLOC_CONF
+unset PYTORCH_CUDA_ALLOC_CONF
+
 if [[ ! -f "${RESUME_PATH}" ]]; then
   printf 'ERROR: Resume checkpoint not found: %s\n' "${RESUME_PATH}" >&2
   exit 1
@@ -89,7 +94,6 @@ nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version --format=csv
 printf '\n=== TESTS ===\n'
 "${PYTHON}" -m unittest discover -s tests -v
 
-export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export OMP_NUM_THREADS="4"
 
 "${PYTHON}" -u train.py \
