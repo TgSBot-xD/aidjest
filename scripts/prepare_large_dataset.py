@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -118,6 +119,64 @@ def bint_token_count(path: str | pathlib.Path) -> int:
     if path.stat().st_size != expected_size:
         raise ValueError(f"Corrupted BINT payload: {path}")
     return count
+
+
+def sha256_file(path: str | pathlib.Path) -> str:
+    """Return a streaming SHA-256 digest without loading the file into memory."""
+    digest = hashlib.sha256()
+    with pathlib.Path(path).open("rb") as file:
+        while chunk := file.read(8 * 1024**2):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_prepared_dataset(
+    data_dir: str | pathlib.Path, *, verify_hashes: bool = True
+) -> dict[str, Any]:
+    """Validate a transferred large dataset and return its manifest."""
+    data_dir = pathlib.Path(data_dir)
+    manifest_path = data_dir / "dataset.json"
+    train_path = data_dir / "train.bin"
+    val_path = data_dir / "val.bin"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Dataset manifest not found: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("format_version") != 2:
+        raise ValueError("Unsupported or missing dataset manifest format_version")
+    if manifest.get("tokenizer") != "gpt2":
+        raise ValueError("Prepared dataset must use the gpt2 tokenizer")
+    requested = manifest.get("requested")
+    if not isinstance(requested, dict):
+        raise ValueError("Dataset manifest is missing requested settings")
+    if requested.get("repo") != "roneneldan/TinyStories":
+        raise ValueError("Prepared dataset is not based on roneneldan/TinyStories")
+
+    train_count = bint_token_count(train_path)
+    val_count = bint_token_count(val_path)
+    if manifest.get("train_tokens") != train_count:
+        raise ValueError("train.bin token count does not match dataset.json")
+    if manifest.get("val_tokens") != val_count:
+        raise ValueError("val.bin token count does not match dataset.json")
+    if train_count < 1_000_000 or val_count < 513:
+        raise ValueError("Prepared dataset is unexpectedly small")
+    prefix = requested.get("prefix_train")
+    if not isinstance(prefix, dict) or not isinstance(prefix.get("tokens"), int):
+        raise ValueError("Dataset manifest is missing the WikiText prefix metadata")
+    if train_count <= prefix["tokens"]:
+        raise ValueError("Prepared train split does not contain streamed TinyStories")
+
+    if verify_hashes:
+        expected_train_hash = manifest.get("train_sha256")
+        expected_val_hash = manifest.get("val_sha256")
+        if not isinstance(expected_train_hash, str) or not isinstance(
+            expected_val_hash, str
+        ):
+            raise ValueError("Dataset manifest is missing SHA-256 checksums")
+        if sha256_file(train_path) != expected_train_hash:
+            raise ValueError("train.bin SHA-256 mismatch")
+        if sha256_file(val_path) != expected_val_hash:
+            raise ValueError("val.bin SHA-256 mismatch")
+    return manifest
 
 
 def _text_batches(
@@ -267,7 +326,8 @@ def main() -> None:
                 existing.get("train_tokens") == train_count
                 and existing.get("val_tokens") == val_count
             )
-            if counts_match:
+            if counts_match and existing.get("format_version") == 2:
+                validate_prepared_dataset(output_dir)
                 print(
                     f"Dataset already prepared: train={train_count:,}, "
                     f"val={val_count:,}"
@@ -323,9 +383,12 @@ def main() -> None:
         raise ValueError("training split must be larger than validation split")
 
     manifest = {
+        "format_version": 2,
         "requested": requested,
         "train_tokens": train_count,
         "val_tokens": val_count,
+        "train_sha256": sha256_file(train_path),
+        "val_sha256": sha256_file(val_path),
         "tokenizer": "gpt2",
         "document_separator_token": tokenizer.eos_id,
     }

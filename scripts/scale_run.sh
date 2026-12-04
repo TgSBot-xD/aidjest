@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Build a larger mixed dataset and train a fresh ~208M model within a total budget.
+# Train a fresh ~208M model from a locally prepared and transferred dataset.
 # Start it with: nohup bash scripts/scale_run.sh >/dev/null 2>&1 &
 
 set -Eeuo pipefail
@@ -59,11 +59,6 @@ PY
 )"
 DEADLINE_EPOCH=$((START_EPOCH + TOTAL_SECONDS))
 
-if [[ ! -f "${PROJECT_DIR}/data/train.bin" ]]; then
-  printf 'ERROR: Existing WikiText data/train.bin is required.\n' >&2
-  exit 1
-fi
-
 if find "${OUTPUT_DIR}" -maxdepth 1 -type f -name 'step_*.pt' -print -quit 2>/dev/null | grep -q .; then
   printf 'ERROR: %s already contains checkpoints; choose SCALE_OUTPUT_DIR.\n' "${OUTPUT_DIR}" >&2
   exit 1
@@ -105,18 +100,11 @@ nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version --format=csv
 printf '\n=== TESTS ===\n'
 "${PYTHON}" -m unittest discover -s tests -v
 
-export HF_HUB_ETAG_TIMEOUT="300"
-export HF_HUB_DOWNLOAD_TIMEOUT="3000"
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export OMP_NUM_THREADS="4"
 
-printf '\n=== DATASET ===\n'
-"${PYTHON}" -u scripts/prepare_large_dataset.py \
-  --output "${DATA_DIR}" \
-  --prefix_train "${PROJECT_DIR}/data/train.bin" \
-  --max_train_tokens 700000000 \
-  --max_val_tokens 25000000 \
-  --encode_threads 4
+printf '\n=== TRANSFERRED DATASET ===\n'
+"${PYTHON}" -u scripts/validate_large_dataset.py --data_dir "${DATA_DIR}"
 
 printf '\n=== VRAM PROBE ===\n'
 BATCH_SIZE=0
@@ -145,7 +133,7 @@ SAVE_STEPS=$((10000 * 8 / BATCH_SIZE))
 # Reserve 15 minutes for final validation, checkpoint serialization and generation.
 remaining_seconds=$((DEADLINE_EPOCH - $(date +%s) - 900))
 if (( remaining_seconds < 3600 )); then
-  printf 'ERROR: Less than one training hour remains after data preparation.\n' >&2
+  printf 'ERROR: Less than one training hour remains after preflight checks.\n' >&2
   exit 1
 fi
 TRAIN_HOURS="$("${PYTHON}" - "${remaining_seconds}" <<'PY'
