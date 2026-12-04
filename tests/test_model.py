@@ -20,6 +20,17 @@ def tiny_config(rope: bool) -> ModelConfig:
 
 
 class ModelTests(unittest.TestCase):
+    def test_tie_weights_restores_shared_parameter(self):
+        model = Transformer(tiny_config(rope=True))
+        model.lm_head.weight = torch.nn.Parameter(
+            model.lm_head.weight.detach().clone()
+        )
+        self.assertIsNot(model.lm_head.weight, model.wte.weight)
+
+        model.tie_weights()
+
+        self.assertIs(model.lm_head.weight, model.wte.weight)
+
     def test_forward_and_backward_with_rope_and_checkpoint(self):
         model = Transformer(tiny_config(rope=True)).train()
         input_ids = torch.randint(0, 32, (2, 8))
